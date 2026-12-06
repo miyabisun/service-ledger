@@ -1,22 +1,44 @@
-//! A real browser for the page tests: chrome-headless-shell of Chrome for Testing, driven
-//! through the chromedriver of the same version over HTTP, by the commands of W3C
-//! `WebDriver`, and by the commands of the Chrome `DevTools` Protocol chromedriver passes on
-//! (`goog/cdp/execute`) for what `WebDriver` has no command for: the width and the theme of
-//! the window, and the mouse and the keys as a person works them.
-//! `bin/browser` fetches both programs, of the version it pins, into the cache.
+//! A real browser for the page tests: `chrome-headless-shell` of Chrome for Testing, driven
+//! directly over the Chrome `DevTools` Protocol (`CDP`) WebSocket.
+//!
+//! One browser process (or an already running one named by `CHROME_CDP_URL`) is shared across
+//! tests; each test gets its own isolated `BrowserContext` via [`Browser::new_page`] so tests
+//! can run in parallel without sharing cookies, storage, viewport size, or color-scheme media.
+//! `bin/browser` fetches the pinned `chrome-headless-shell` into the user's cache.
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
+    fs::File,
     net::TcpListener,
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::cdp::{
+    chrome_args, key_spec, mouse_spec, normalize_cdp_url, parse_ws_url, truthy, wrap_js,
 };
 
 /// How long [`Page::until`] waits for what it waits for.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// How often it looks again.
+/// How often polling checks again.
 const AGAIN: Duration = Duration::from_millis(10);
+/// How long browser startup waits for `DevTools` to print its WebSocket URL.
+const START_PATIENCE: Duration = Duration::from_secs(15);
+/// How long a single CDP command waits for a response.
+const COMMAND_PATIENCE: Duration = Duration::from_secs(30);
+/// How long [`Page::open`] waits for `Page.loadEventFired`.
+const NAVIGATE_PATIENCE: Duration = Duration::from_secs(15);
+/// Optional environment variable pointing to an existing CDP WebSocket endpoint (`ws://...`).
+const CDP_URL_ENV: &str = "CHROME_CDP_URL";
 /// How many ports a program is given before it is taken not to start.
 pub const TRIES: usize = 5;
 
@@ -29,21 +51,7 @@ pub fn free_port() -> u16 {
         .port()
 }
 
-/// One browser with one page, for every test of a run, one test after another.
-pub struct Page {
-    driver: Child,
-    /// The URL of the session, which the commands are sent under.
-    session: String,
-    http: reqwest::Client,
-    /// Whether chromedriver and what it started have ended.
-    ended: bool,
-    /// The temporary directory chromedriver and the browser are started with (`TMPDIR`): the
-    /// profile of the session lies in it, and goes with it once they have ended (a field is
-    /// dropped after `drop`).
-    _scratch: tempfile::TempDir,
-}
-
-/// Where `bin/browser` keeps the programs, which it fetches when they are not there yet.
+/// Where `bin/browser` keeps `chrome-headless-shell`, fetching it when not cached yet.
 fn fetched() -> PathBuf {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/bin/browser");
     let ran = Command::new("python3")
@@ -60,105 +68,30 @@ fn fetched() -> PathBuf {
     PathBuf::from(String::from_utf8(ran.stdout).unwrap().trim())
 }
 
-/// Whether a JSON value is one JavaScript takes for true.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(yes) => *yes,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
+/// Lock helper that recovers the inner value if another task panicked while holding it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Page {
-    /// Starts chromedriver on a free port, and a session with a browser.
-    pub async fn start() -> Self {
-        let place = fetched();
-        let scratch = tempfile::tempdir().unwrap();
-        let http = reqwest::Client::new();
-        let mut tries = 0..TRIES;
-        // a port that was free may be taken by the time chromedriver binds it
-        let (driver, base) = loop {
-            assert!(tries.next().is_some(), "chromedriver did not start");
-            let port = free_port();
-            let mut driver = Command::new(place.join("chromedriver-linux64/chromedriver"))
-                .arg(format!("--port={port}"))
-                .env("TMPDIR", scratch.path())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                // its own group, so that what it started ends with it
-                .process_group(0)
-                .spawn()
-                .unwrap();
-            let base = format!("http://127.0.0.1:{port}");
-            if Self::answers(&http, &base, &mut driver).await {
-                break (driver, base);
-            }
-            let _ = driver.wait();
-        };
-        let mut page = Self {
-            driver,
-            session: String::new(),
-            http,
-            ended: false,
-            _scratch: scratch,
-        };
-        let binary = place.join("chrome-headless-shell-linux64/chrome-headless-shell");
-        let started = page
-            .send(
-                reqwest::Method::POST,
-                &format!("{base}/session"),
-                &json!({"capabilities": {"alwaysMatch": {
-                    "browserName": "chrome",
-                    "goog:chromeOptions": {
-                        "binary": binary,
-                        // without the scroll bars hidden a narrow window loses 15px to one
-                        "args": ["--window-size=1280,800", "--hide-scrollbars"],
-                    },
-                }}}),
-            )
-            .await;
-        let id = started["sessionId"].as_str().unwrap();
-        page.session = format!("{base}/session/{id}");
-        page
-    }
+/// A managed `chrome-headless-shell` child process and its temporary profile directory.
+struct OwnedProcess {
+    child: Child,
+    ended: bool,
+    /// Temporary profile and stderr log directory; removed after `end()` on drop.
+    _scratch: tempfile::TempDir,
+}
 
-    /// Waits until chromedriver answers. `false` when it ended instead.
-    async fn answers(http: &reqwest::Client, base: &str, driver: &mut Child) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Ok(answer) = http.get(format!("{base}/status")).send().await {
-                return answer.status().is_success();
-            }
-            if driver.try_wait().unwrap().is_some() {
-                return false;
-            }
-            assert!(Instant::now() < deadline, "chromedriver did not answer");
-            tokio::time::sleep(AGAIN).await;
-        }
-    }
-
-    /// Ends the session and chromedriver, and waits until they are gone.
-    pub async fn close(mut self) {
-        let _ = self
-            .http
-            .delete(&self.session)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await;
-        self.end();
-    }
-
-    /// Ends chromedriver and what it started, and waits until it is gone.
+impl OwnedProcess {
     fn end(&mut self) {
-        let group = format!("-{}", self.driver.id());
+        if self.ended {
+            return;
+        }
+        let group = format!("-{}", self.child.id());
         let _ = Command::new("kill")
             .args(["-TERM", "--", &group])
             .stderr(Stdio::null())
             .status();
-        let _ = self.driver.wait();
-        // a browser that outlives chromedriver for a moment is in the same group
+        let _ = self.child.wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Command::new("kill")
             .args(["-0", "--", &group])
@@ -175,69 +108,356 @@ impl Page {
             .status();
         self.ended = true;
     }
+}
 
-    /// Sends a command of `WebDriver` and answers with its value. A command that fails fails
-    /// the test, with what the browser said.
-    async fn send(&self, method: reqwest::Method, url: &str, body: &Value) -> Value {
-        let mut request = self.http.request(method, url);
-        if !body.is_null() {
-            request = request.json(body);
-        }
-        let answer = request
-            .send()
+impl Drop for OwnedProcess {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
+type LoadMap = HashMap<String, watch::Sender<u64>>;
+
+/// Multiplexed CDP WebSocket connection shared across all [`Page`] instances of a [`Browser`].
+struct Cdp {
+    tx: mpsc::UnboundedSender<String>,
+    next_id: AtomicU64,
+    pending: Arc<Mutex<PendingMap>>,
+    loads: Arc<Mutex<LoadMap>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Cdp {
+    async fn connect(ws_url: &str) -> Arc<Self> {
+        let (ws, _) = connect_async(ws_url)
             .await
-            .unwrap_or_else(|error| panic!("{url}: {error}"));
-        let status = answer.status();
-        let said: Value = answer.json().await.unwrap_or(Value::Null);
-        assert!(status.is_success(), "{url}: {status} {said}");
-        said["value"].clone()
+            .unwrap_or_else(|error| panic!("could not connect to CDP at {ws_url}: {error}"));
+        let (mut write, mut read) = ws.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending = Arc::new(Mutex::new(PendingMap::new()));
+        let loads = Arc::new(Mutex::new(LoadMap::new()));
+
+        let pending_task = Arc::clone(&pending);
+        let loads_task = Arc::clone(&loads);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    outgoing = rx.recv() => {
+                        let Some(text) = outgoing else {
+                            let _ = write.send(Message::Close(None)).await;
+                            break;
+                        };
+                        if write.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    incoming = read.next() => {
+                        let Some(Ok(message)) = incoming else {
+                            break;
+                        };
+                        match message {
+                            Message::Text(text) => {
+                                Self::dispatch(&text, &pending_task, &loads_task);
+                            }
+                            Message::Ping(payload) => {
+                                if write.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Close(_) => break,
+                            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
+                        }
+                    }
+                }
+            }
+            for (_, waiter) in lock(&pending_task).drain() {
+                let _ = waiter.send(Err("CDP connection closed".to_owned()));
+            }
+        });
+
+        Arc::new(Self {
+            tx,
+            next_id: AtomicU64::new(1),
+            pending,
+            loads,
+            task: Mutex::new(Some(handle)),
+        })
     }
 
-    /// Sends a command of the Chrome `DevTools` Protocol to the page.
+    fn dispatch(text: &str, pending: &Mutex<PendingMap>, loads: &Mutex<LoadMap>) {
+        let Ok(msg) = serde_json::from_str::<Value>(text) else {
+            return;
+        };
+        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+            if let Some(waiter) = lock(pending).remove(&id) {
+                let outcome = msg.get("error").map_or_else(
+                    || Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                    |error| Err(error.to_string()),
+                );
+                let _ = waiter.send(outcome);
+            }
+            return;
+        }
+        if msg.get("method").and_then(Value::as_str) == Some("Page.loadEventFired")
+            && let Some(session_id) = msg.get("sessionId").and_then(Value::as_str)
+            && let Some(sender) = lock(loads).get(session_id)
+        {
+            sender.send_modify(|count| *count += 1);
+        }
+    }
+
+    fn register_session(&self, session_id: &str) -> watch::Receiver<u64> {
+        let (tx, rx) = watch::channel(0u64);
+        lock(&self.loads).insert(session_id.to_owned(), tx);
+        rx
+    }
+
+    fn unregister_session(&self, session_id: &str) {
+        lock(&self.loads).remove(session_id);
+    }
+
+    async fn call(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut payload = json!({"id": id, "method": method, "params": params});
+        if let Some(session) = session_id {
+            payload["sessionId"] = Value::String(session.to_owned());
+        }
+        let encoded = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+        let (waiter, answer) = oneshot::channel();
+        lock(&self.pending).insert(id, waiter);
+        if self.tx.send(encoded).is_err() {
+            lock(&self.pending).remove(&id);
+            return Err("CDP connection closed".to_owned());
+        }
+        match tokio::time::timeout(COMMAND_PATIENCE, answer).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => Err("CDP response channel closed".to_owned()),
+            Err(_) => {
+                lock(&self.pending).remove(&id);
+                Err(format!("{method} timed out after {COMMAND_PATIENCE:?}"))
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        let handle = lock(&self.task).take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+/// One `chrome-headless-shell` browser shared by every test in a run.
+pub struct Browser {
+    cdp: Arc<Cdp>,
+    owned: Option<OwnedProcess>,
+}
+
+impl Browser {
+    /// Connects to `CHROME_CDP_URL` when set, otherwise starts one `chrome-headless-shell`
+    /// process pinned by `bin/browser`.
+    pub async fn start() -> Self {
+        let external = std::env::var(CDP_URL_ENV).ok();
+        if let Some(ws_url) =
+            normalize_cdp_url(external.as_deref()).unwrap_or_else(|message| panic!("{message}"))
+        {
+            let cdp = Cdp::connect(&ws_url).await;
+            return Self { cdp, owned: None };
+        }
+
+        let place = fetched();
+        let binary = place.join("chrome-headless-shell-linux64/chrome-headless-shell");
+        let scratch = tempfile::tempdir().unwrap();
+        let profile = scratch.path().join("profile");
+        let log_path = scratch.path().join("chrome.log");
+        let log_file = File::create(&log_path).unwrap();
+
+        let mut child = Command::new(&binary)
+            .args(chrome_args(&profile))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file))
+            // its own group, so that every renderer and helper process ends with it
+            .process_group(0)
+            .spawn()
+            .unwrap_or_else(|error| panic!("could not start {}: {error}", binary.display()));
+
+        let deadline = Instant::now() + START_PATIENCE;
+        let ws_url = loop {
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if let Some(url) = parse_ws_url(&log) {
+                break url;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("chrome-headless-shell exited early ({status}):\n{log}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "chrome-headless-shell did not print a DevTools URL within {START_PATIENCE:?}:\n{log}"
+            );
+            tokio::time::sleep(AGAIN).await;
+        };
+
+        let owned = OwnedProcess {
+            child,
+            ended: false,
+            _scratch: scratch,
+        };
+        let cdp = Cdp::connect(&ws_url).await;
+        Self {
+            cdp,
+            owned: Some(owned),
+        }
+    }
+
+    /// Opens an isolated `BrowserContext` and page.
+    pub async fn new_page(&self) -> Page {
+        let created_ctx = self
+            .cdp
+            .call(
+                None,
+                "Target.createBrowserContext",
+                json!({"disposeOnDetach": true}),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("Target.createBrowserContext failed: {error}"));
+        let context_id = created_ctx["browserContextId"].as_str().unwrap().to_owned();
+
+        let created_target = self
+            .cdp
+            .call(
+                None,
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "browserContextId": context_id,
+                    "width": 1280,
+                    "height": 800,
+                }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("Target.createTarget failed: {error}"));
+        let target_id = created_target["targetId"].as_str().unwrap().to_owned();
+
+        let attached = self
+            .cdp
+            .call(
+                None,
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("Target.attachToTarget failed: {error}"));
+        let session_id = attached["sessionId"].as_str().unwrap().to_owned();
+
+        let loads = self.cdp.register_session(&session_id);
+        let page = Page {
+            cdp: Arc::clone(&self.cdp),
+            context_id,
+            session_id,
+            loads,
+            closed: AtomicBool::new(false),
+        };
+        page.cdp("Page.enable", json!({})).await;
+        page
+    }
+
+    /// Closes the CDP connection, and stops the browser if this runner started it.
+    pub async fn close(mut self) {
+        if let Some(mut owned) = self.owned.take() {
+            let _ = self.cdp.call(None, "Browser.close", json!({})).await;
+            self.cdp.shutdown().await;
+            owned.end();
+        } else {
+            self.cdp.shutdown().await;
+        }
+    }
+}
+
+/// One isolated page inside its own `BrowserContext`, safe to run concurrently with sibling pages.
+pub struct Page {
+    cdp: Arc<Cdp>,
+    context_id: String,
+    session_id: String,
+    loads: watch::Receiver<u64>,
+    closed: AtomicBool,
+}
+
+impl Page {
+    /// Sends a CDP command to this page's session and returns its result.
     async fn cdp(&self, command: &str, params: Value) -> Value {
-        let url = format!("{}/goog/cdp/execute", self.session);
-        self.send(
-            reqwest::Method::POST,
-            &url,
-            &json!({"cmd": command, "params": params}),
-        )
-        .await
+        self.cdp
+            .call(Some(&self.session_id), command, params)
+            .await
+            .unwrap_or_else(|error| panic!("{command} failed: {error}"))
     }
 
-    /// Opens `url`, and returns once the browser has loaded it.
-    pub async fn open(&self, url: &str) {
-        let at = format!("{}/url", self.session);
-        self.send(reqwest::Method::POST, &at, &json!({"url": url}))
+    /// Disposes this page's `BrowserContext` so its storage and renderer are freed promptly.
+    pub async fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cdp.unregister_session(&self.session_id);
+        let _ = self
+            .cdp
+            .call(
+                None,
+                "Target.disposeBrowserContext",
+                json!({"browserContextId": self.context_id}),
+            )
             .await;
     }
 
-    /// Runs `script` as the body of a function on the page, which is given `args` as
-    /// `arguments`, and answers with what it returns (a promise is waited for).
+    /// Opens `url`, and returns once the browser has fired the document's `load` event.
+    pub async fn open(&self, url: &str) {
+        let mut loads = self.loads.clone();
+        let before = *loads.borrow_and_update();
+        let result = self.cdp("Page.navigate", json!({"url": url})).await;
+        if let Some(error) = result.get("errorText").and_then(Value::as_str) {
+            panic!("could not open {url}: {error}");
+        }
+        if result.get("loaderId").is_some() {
+            let waited =
+                tokio::time::timeout(NAVIGATE_PATIENCE, loads.wait_for(|&count| count > before))
+                    .await;
+            assert!(
+                matches!(waited, Ok(Ok(_))),
+                "page did not finish loading {url} within {NAVIGATE_PATIENCE:?}"
+            );
+        }
+    }
+
+    /// Runs `script` as the body of an async function on the page with `args` bound to
+    /// `arguments`, and returns its resolved JSON value.
     pub async fn js(&self, script: &str, args: Value) -> Value {
-        let url = format!("{}/execute/sync", self.session);
-        let args = match args {
-            Value::Array(_) => args,
-            Value::Null => json!([]),
-            one => json!([one]),
-        };
-        let asked = json!({"script": script, "args": args});
-        let answer = self
-            .http
-            .post(&url)
-            .json(&asked)
-            .send()
-            .await
-            .unwrap_or_else(|error| panic!("{url}: {error}"));
-        let status = answer.status();
-        let said: Value = answer.json().await.unwrap_or(Value::Null);
-        assert!(
-            status.is_success(),
-            "the page could not run `{script}`: {}",
-            said["value"]["message"]
+        let expression = wrap_js(script, &args);
+        let result = self
+            .cdp(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+            )
+            .await;
+        if let Some(details) = result.get("exceptionDetails") {
+            let message = details["exception"]["description"]
                 .as_str()
-                .unwrap_or(&said.to_string())
-        );
-        said["value"].clone()
+                .or_else(|| details["text"].as_str())
+                .map_or_else(|| details.to_string(), str::to_owned);
+            panic!("the page could not run `{script}`: {message}");
+        }
+        result["result"]
+            .get("value")
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     /// Runs `script` (as [`Page::js`] does) every 10ms until it returns what JavaScript takes
@@ -284,15 +504,17 @@ impl Page {
     /// The mouse, as a person works it: `kind` is "pressed", "moved" or "released", at `x`,
     /// `y` of the window, with the left button, or none held down for "moved".
     pub async fn mouse(&self, kind: &str, x: f64, y: f64) {
-        let (kind, button, held, clicks) = match kind {
-            "pressed" => ("mousePressed", "left", 1, 1),
-            "moved" => ("mouseMoved", "none", 0, 0),
-            "released" => ("mouseReleased", "left", 0, 1),
-            other => panic!("the mouse is not {other}"),
-        };
+        let spec = mouse_spec(kind).unwrap_or_else(|| panic!("the mouse is not {kind}"));
         self.cdp(
             "Input.dispatchMouseEvent",
-            json!({"type": kind, "x": x, "y": y, "button": button, "buttons": held, "clickCount": clicks}),
+            json!({
+                "type": spec.event_type,
+                "x": x,
+                "y": y,
+                "button": spec.button,
+                "buttons": spec.buttons,
+                "clickCount": spec.clicks,
+            }),
         )
         .await;
     }
@@ -310,26 +532,18 @@ impl Page {
     /// `Enter`. The browser does what the key does there: it moves the focus, and follows a
     /// link.
     pub async fn key(&self, key: &str) {
-        let (name, modifiers) = key
-            .strip_prefix("Shift+")
-            .map_or((key, 0), |rest| (rest, 8));
-        let (code, text) = match name {
-            "Escape" => (27, ""),
-            "Tab" => (9, ""),
-            "Enter" => (13, "\r"),
-            other => panic!("the key {other} is not known here"),
-        };
-        // a key that types something is a keyDown with its text, the others a rawKeyDown
-        let down = if text.is_empty() {
-            "rawKeyDown"
-        } else {
-            "keyDown"
-        };
-        for kind in [down, "keyUp"] {
+        let spec = key_spec(key).unwrap_or_else(|| panic!("the key {key} is not known here"));
+        for kind in [spec.down_type, "keyUp"] {
             self.cdp(
                 "Input.dispatchKeyEvent",
-                json!({"type": kind, "key": name, "code": name, "windowsVirtualKeyCode": code,
-                    "modifiers": modifiers, "text": if kind == "keyUp" { "" } else { text }}),
+                json!({
+                    "type": kind,
+                    "key": spec.key,
+                    "code": spec.code,
+                    "windowsVirtualKeyCode": spec.virtual_key,
+                    "modifiers": spec.modifiers,
+                    "text": if kind == "keyUp" { "" } else { spec.text },
+                }),
             )
             .await;
         }
@@ -338,8 +552,22 @@ impl Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        if !self.ended {
-            self.end();
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cdp.unregister_session(&self.session_id);
+        let cdp = Arc::clone(&self.cdp);
+        let context_id = self.context_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = cdp
+                    .call(
+                        None,
+                        "Target.disposeBrowserContext",
+                        json!({"browserContextId": context_id}),
+                    )
+                    .await;
+            });
         }
     }
 }

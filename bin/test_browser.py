@@ -28,10 +28,9 @@ def archive(files):
 
 
 SHELL = archive({"shell/run": (b"#!/bin/sh\n", 0o755), "shell/notes": (b"notes", 0o644)})
-DRIVER = archive({"driver/drive": (b"#!/bin/sh\n", 0o755)})
-SERVED = {"shell.zip": SHELL, "driver.zip": DRIVER}
+SERVED = {"shell.zip": SHELL}
 ARCHIVES = {name: hashlib.sha256(data).hexdigest() for name, data in SERVED.items()}
-PROGRAMS = ("shell/run", "driver/drive")
+PROGRAMS = ("shell/run",)
 
 
 class Home(unittest.TestCase):
@@ -82,12 +81,12 @@ class Fetch(unittest.TestCase):
 
     def test_the_programs_are_unpacked_with_what_runs_them_and_the_archives_are_not_kept(self):
         self.assertEqual(self.fetch(self.get()), self.place)
-        self.assertEqual(sorted(self.asked), ["https://example.test/1.2.3/driver.zip", "https://example.test/1.2.3/shell.zip"])
+        self.assertEqual(self.asked, ["https://example.test/1.2.3/shell.zip"])
         for program in PROGRAMS:
             with self.subTest(program=program):
                 self.assertTrue(os.access(self.place / program, os.X_OK))
         self.assertFalse(os.access(self.place / "shell/notes", os.X_OK))
-        self.assertEqual(sorted(path.name for path in self.place.iterdir()), ["driver", "shell"])
+        self.assertEqual([path.name for path in self.place.iterdir()], ["shell"])
         self.assertEqual(list(self.place.parent.iterdir()), [self.place])
 
     def test_a_browser_that_is_there_is_not_fetched_again(self):
@@ -97,9 +96,10 @@ class Fetch(unittest.TestCase):
         self.assertEqual(self.asked, [])
 
     def test_an_archive_that_is_not_the_one_pinned_is_refused_and_nothing_is_left(self):
+        tampered = archive({"shell/run": (b"#!/bin/sh\necho tampered\n", 0o755)})
         with self.assertRaises(SystemExit) as refused:
-            self.fetch(self.get({"shell.zip": SHELL, "driver.zip": SHELL}))
-        self.assertIn("driver.zip", str(refused.exception.code))
+            self.fetch(self.get({"shell.zip": tampered}))
+        self.assertIn("shell.zip", str(refused.exception.code))
         self.assertEqual(list(self.place.parent.iterdir()), [])
 
     def test_a_fetch_that_fails_leaves_nothing(self):

@@ -178,12 +178,14 @@ docker build --tag service-ledger:test .
 bash scripts/smoke-image.sh service-ledger:test
 ```
 
-`npm --prefix client test` runs the UI tests in jsdom. `cargo test` also runs the browser
+`npm --prefix client test` runs the UI tests in happy-dom. `cargo test` also runs the browser
 tests in [`tests/page.rs`](tests/page.rs) for layout, scrolling, theme colours and keyboard
 focus. They start the server binary on a free port with a throwaway database of fictional
-services, and drive one headless Chromium through ChromeDriver at desktop and phone widths in
-both themes. On first use, [`bin/browser`](bin/browser) downloads the pinned Chrome for
-Testing build into `~/.cache/chrome-for-testing/`.
+services, and drive one `chrome-headless-shell` instance directly over the Chrome DevTools
+Protocol (CDP) WebSocket across up to four parallel `BrowserContext`s at desktop and phone
+widths in both themes. Set `CHROME_CDP_URL=ws://...` to reuse an already running browser
+during local iteration. On first use, [`bin/browser`](bin/browser) downloads the pinned Chrome
+for Testing build into `~/.cache/chrome-for-testing/`.
 The image smoke test runs the container on an empty volume, registers a fictional service,
 restarts it, and reads the service back.
 [`DESIGN.md`](DESIGN.md) is the UI's design contract.

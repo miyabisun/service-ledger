@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Fetches the browser the page tests (tests/page.rs) drive: chrome-headless-shell and the
-chromedriver of the same version of Chrome for Testing. It keeps them in the cache of the user
-and prints the directory that holds them; once they are there it does not go out to the
-network."""
+"""Fetches the browser the page tests (tests/page.rs) drive: chrome-headless-shell of
+Chrome for Testing. It keeps it in the cache of the user, where the repositories that pin
+the same version share it, and prints the directory that holds it; once it is there it does
+not go out to the network."""
 import hashlib
 import os
 import shutil
@@ -17,11 +17,10 @@ VERSION = "158.0.8127.88"
 # What is fetched of the version, each archive with its SHA-256.
 ARCHIVES = {
     "chrome-headless-shell-linux64.zip": "63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b",
-    "chromedriver-linux64.zip": "afabc2d0f866af4d9e209389f930ce34b5f2d365fb1b6c83874845cc123b0e2e",
 }
 URL = "https://storage.googleapis.com/chrome-for-testing-public/{version}/linux64/{name}"
-# The programs the tests start, under the directory.
-PROGRAMS = ("chrome-headless-shell-linux64/chrome-headless-shell", "chromedriver-linux64/chromedriver")
+# The program the tests start, under the directory.
+PROGRAMS = ("chrome-headless-shell-linux64/chrome-headless-shell",)
 
 
 def home(environ):

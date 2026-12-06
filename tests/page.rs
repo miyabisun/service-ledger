@@ -1,10 +1,12 @@
 //! The page of the real binary in a real browser, for what only a browser's engine shows:
 //! where things lie and how big they are, the colours the theme resolves to, scrolling, and
-//! the focus the keyboard moves with its ring. The rest of the page is tested in jsdom
+//! the focus the keyboard moves with its ring. The rest of the page is tested in happy-dom
 //! (client/src/**/*.test.ts).
 //!
 //! One browser and one ledger: the server starts on a free port with a throwaway database of
-//! fictional services, and the tests run one after another, in the order they are written.
+//! fictional services, and tests run in parallel (up to four concurrent `BrowserContext`s
+//! inside that single browser), each on an isolated page in a window of 1280 by 720 in the
+//! light. Set `CHROME_CDP_URL=ws://...` to reuse an already running `chrome-headless-shell`.
 //! `cargo test --test page -- <words>` runs the tests whose titles hold any of the words;
 //! `--skip <words>` leaves those out.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fns
@@ -16,11 +18,17 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 
-use browser::{Page, TRIES, free_port};
+use browser::{Browser, Page, TRIES, free_port};
 
 #[path = "support/browser.rs"]
 mod browser;
+#[path = "support/cdp.rs"]
+mod cdp;
+
+/// Maximum number of concurrent `BrowserContext`s sharing the single browser process.
+const CONCURRENCY: usize = 4;
 
 type Run = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A test: its title, and what it does on the page and the ledger.
@@ -32,9 +40,14 @@ macro_rules! test {
     };
 }
 
-/// The tests, in the order they run.
+/// The tests, run concurrently across isolated `BrowserContext`s (up to `CONCURRENCY`).
 const TESTS: &[Test] = &[
-    test!("the list flows with the page", list_flows),
+    test!(
+        "1440x900: the list flows with the page",
+        list_flows_1440x900
+    ),
+    test!("375x812: the list flows with the page", list_flows_375x812),
+    test!("320x640: the list flows with the page", list_flows_320x640),
     test!(
         "375px: the address link is a 44px target",
         address_link_target
@@ -238,56 +251,66 @@ const GEOMETRY: &str = "const cards = [...document.querySelectorAll('.card')] \
        background: getComputedStyle(document.body).backgroundColor, \
      };";
 
-/// At desktop and phone widths in both themes, the 101 cards lie in the page, which scrolls
+/// At `width` by `height` in both themes, the 101 cards lie in the page, which scrolls
 /// as a whole: nothing spills sideways, the list does not scroll inside, the first cards
 /// come within the budgets of DESIGN.md, and the background is the theme's.
-async fn list_flows(page: Arc<Page>, ledger: Arc<Ledger>) {
-    for (width, height) in [(1440, 900), (375, 812), (320, 640)] {
-        for theme in ["dark", "light"] {
-            let look = format!("{width} {theme}");
-            page.look(theme, width, height).await;
-            page.open(&ledger.url("/")).await;
-            page.until(
-                &format!("{look}: 101 cards"),
-                "return document.querySelectorAll('.card').length === 101;",
-                Value::Null,
-            )
+async fn list_flows_at(page: &Page, ledger: &Ledger, width: u32, height: u32) {
+    for theme in ["dark", "light"] {
+        let look = format!("{width} {theme}");
+        page.look(theme, width, height).await;
+        page.open(&ledger.url("/")).await;
+        page.until(
+            &format!("{look}: 101 cards"),
+            "return document.querySelectorAll('.card').length === 101;",
+            Value::Null,
+        )
+        .await;
+        let geometry = page.js(GEOMETRY, Value::Null).await;
+        assert_eq!(
+            geometry["documentWidth"],
+            json!(width),
+            "{look}: the page is wider than the window ({geometry})"
+        );
+        assert!(
+            geometry["innerScroll"].as_f64().unwrap() <= 1.0,
+            "{look}: the list scrolls inside ({geometry})"
+        );
+        // budgets measured with the header, search field and filters (DESIGN.md)
+        let narrow = width == 320;
+        assert!(
+            geometry["firstTop"].as_f64().unwrap() <= if narrow { 260.0 } else { 210.0 },
+            "{look}: the first card starts too low ({geometry})"
+        );
+        assert!(
+            geometry["visible"].as_u64().unwrap() >= if narrow { 4 } else { 8 },
+            "{look}: too few cards are wholly in sight ({geometry})"
+        );
+        assert_eq!(
+            geometry["background"],
+            json!(if theme == "dark" { DARK } else { LIGHT }),
+            "{look}: the background is not the theme's"
+        );
+        page.wheel(f64::from(width) / 2.0, f64::from(height) / 2.0, 600.0)
             .await;
-            let geometry = page.js(GEOMETRY, Value::Null).await;
-            assert_eq!(
-                geometry["documentWidth"],
-                json!(width),
-                "{look}: the page is wider than the window ({geometry})"
-            );
-            assert!(
-                geometry["innerScroll"].as_f64().unwrap() <= 1.0,
-                "{look}: the list scrolls inside ({geometry})"
-            );
-            // budgets measured with the header, search field and filters (DESIGN.md)
-            let narrow = width == 320;
-            assert!(
-                geometry["firstTop"].as_f64().unwrap() <= if narrow { 260.0 } else { 210.0 },
-                "{look}: the first card starts too low ({geometry})"
-            );
-            assert!(
-                geometry["visible"].as_u64().unwrap() >= if narrow { 4 } else { 8 },
-                "{look}: too few cards are wholly in sight ({geometry})"
-            );
-            assert_eq!(
-                geometry["background"],
-                json!(if theme == "dark" { DARK } else { LIGHT }),
-                "{look}: the background is not the theme's"
-            );
-            page.wheel(f64::from(width) / 2.0, f64::from(height) / 2.0, 600.0)
-                .await;
-            page.until(
-                &format!("{look}: the page scrolls with the wheel"),
-                "return scrollY > 500;",
-                Value::Null,
-            )
-            .await;
-        }
+        page.until(
+            &format!("{look}: the page scrolls with the wheel"),
+            "return scrollY > 500;",
+            Value::Null,
+        )
+        .await;
     }
+}
+
+async fn list_flows_1440x900(page: Arc<Page>, ledger: Arc<Ledger>) {
+    list_flows_at(&page, &ledger, 1440, 900).await;
+}
+
+async fn list_flows_375x812(page: Arc<Page>, ledger: Arc<Ledger>) {
+    list_flows_at(&page, &ledger, 375, 812).await;
+}
+
+async fn list_flows_320x640(page: Arc<Page>, ledger: Arc<Ledger>) {
+    list_flows_at(&page, &ledger, 320, 640).await;
 }
 
 /// At 375px the link to a service's address page is a target 44px tall.
@@ -458,28 +481,43 @@ async fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let began = Instant::now();
-    let ledger = Arc::new(Ledger::start().await);
-    let page = Arc::new(Page::start().await);
+    let (ledger, browser) = tokio::join!(Ledger::start(), Browser::start());
+    let ledger = Arc::new(ledger);
+    let browser = Arc::new(browser);
+    let limit = Arc::new(Semaphore::new(CONCURRENCY));
+
+    let mut handles = Vec::with_capacity(tests.len());
+    for &(title, test) in &tests {
+        let ledger = Arc::clone(&ledger);
+        let browser = Arc::clone(&browser);
+        let limit = Arc::clone(&limit);
+        handles.push(tokio::spawn(async move {
+            let _permit = limit.acquire_owned().await.unwrap();
+            let page = Arc::new(browser.new_page().await);
+            // each test begins in an isolated BrowserContext on the server's origin,
+            // in a window of 1280 by 720 in the light
+            page.open(&ledger.url("/healthz")).await;
+            page.look("light", 1280, 720).await;
+            let started = Instant::now();
+            let ran = tokio::spawn(test(Arc::clone(&page), Arc::clone(&ledger))).await;
+            let took = started.elapsed().as_secs_f64();
+            page.close().await;
+            (title, ran, took)
+        }));
+    }
+
     let mut failed = Vec::new();
-    for (title, test) in &tests {
-        // each test begins on a page of no state, in a window of 1280 by 720 in the light
-        page.open(&ledger.url("/healthz")).await;
-        page.js("localStorage.clear(); sessionStorage.clear();", Value::Null)
-            .await;
-        page.look("light", 1280, 720).await;
-        let began = Instant::now();
-        let ran = tokio::spawn(test(page.clone(), ledger.clone())).await;
-        let took = began.elapsed().as_secs_f64();
+    for handle in handles {
+        let (title, ran, took) = handle.await.unwrap();
         match ran {
             Ok(()) => println!("test {title} ... ok ({took:.2}s)"),
             Err(error) => {
                 println!("test {title} ... FAILED: {}", said(&*error.into_panic()));
-                failed.push(*title);
+                failed.push(title);
             }
         }
     }
-    let page = Arc::try_unwrap(page).ok().unwrap();
-    page.close().await;
+    Arc::try_unwrap(browser).ok().unwrap().close().await;
     drop(ledger);
     let seconds = began.elapsed().as_secs_f64();
     let count = tests.len();
