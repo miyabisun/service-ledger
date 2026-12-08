@@ -304,8 +304,10 @@ impl Fields {
         {
             return Err("メモに制御文字は使えません".into());
         }
+        let name = single_line("名前", &self.name, MAX_NAME, true)?;
+        validate_service_name(&name)?;
         Ok(Self {
-            name: single_line("名前", &self.name, MAX_NAME, true)?,
+            name,
             website_url: url("Web サイト URL", self.website_url)?,
             address_change_url: url("住所変更ページ URL", self.address_change_url)?,
             change_method: self.change_method,
@@ -314,6 +316,26 @@ impl Fields {
             note,
         })
     }
+}
+
+fn validate_service_name(name: &str) -> Result<(), String> {
+    if let Some(start) = name.find("=?")
+        && name[start + 2..].contains("?=")
+    {
+        return Err("名前に未デコードのメールヘッダ文字列（=?...?=）は使えません".into());
+    }
+    let mut rest = name;
+    while let Some((_, after_lt)) = rest.split_once('<') {
+        if let Some((inside, after_gt)) = after_lt.split_once('>') {
+            if inside.contains('@') {
+                return Err("名前にメールアドレス形式（<...>）は使えません".into());
+            }
+            rest = after_gt;
+        } else {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Split a web URL into its lowercased scheme and authority.
@@ -363,15 +385,55 @@ pub fn origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", authority.to_lowercase()))
 }
 
+const TWO_LEVEL_SUFFIXES: &[&str] = &[
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "ad.jp", "co.uk",
+    "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.kr", "com.cn",
+    "com.tw", "com.hk", "com.sg", "com.br", "com.mx", "co.in",
+];
+
+/// Extract the registrable domain (eTLD+1) from a lowercased hostname without `www.`.
+#[must_use]
+pub fn registrable_domain(host: &str) -> Option<String> {
+    if host.starts_with('[') || host.ends_with(']') {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    // IPv4 address: all labels are digits.
+    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
+        if labels.len() >= 3 {
+            Some(format!("{}.{last_two}", labels[labels.len() - 3]))
+        } else {
+            None
+        }
+    } else {
+        Some(last_two)
+    }
+}
+
 /// Two records name the same service when their names match (trimmed, case-insensitive)
-/// or both have websites on the same host.
+/// or both have websites on the same host / registrable domain.
 #[must_use]
 pub fn same_service(a_name: &str, a_url: Option<&str>, b_name: &str, b_url: Option<&str>) -> bool {
     if a_name.trim().to_lowercase() == b_name.trim().to_lowercase() {
         return true;
     }
     match (a_url.and_then(host_of), b_url.and_then(host_of)) {
-        (Some(a), Some(b)) => a == b,
+        (Some(a), Some(b)) => {
+            if a == b {
+                return true;
+            }
+            matches!(
+                (registrable_domain(&a), registrable_domain(&b)),
+                (Some(ra), Some(rb)) if ra == rb
+            )
+        }
         _ => false,
     }
 }
@@ -458,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn same_service_by_name_or_host() {
+    fn same_service_by_name_or_domain() {
         assert!(same_service(
             " Example Mobile ",
             None,
@@ -471,11 +533,29 @@ mod tests {
             "Example Store",
             Some("https://example.com")
         ));
+        assert!(same_service(
+            "Example",
+            Some("https://example.com"),
+            "Example Member",
+            Some("https://member.example.com")
+        ));
+        assert!(same_service(
+            "Example Bank",
+            Some("https://login.example.co.jp"),
+            "Example Bank Portal",
+            Some("https://example.co.jp")
+        ));
+        assert!(same_service(
+            "Sakura",
+            Some("https://secure.sakura.ad.jp"),
+            "Sakura Internet",
+            Some("https://sakura.ad.jp")
+        ));
         assert!(!same_service(
             "Example",
             Some("https://example.com"),
             "Other",
-            Some("https://other.example.com")
+            Some("https://other.com")
         ));
         assert!(!same_service(
             "Example",
@@ -505,10 +585,14 @@ mod tests {
 
     #[test]
     fn validation_rejects_bad_values() {
-        let cases: [fn(&mut Fields); 7] = [
+        let cases: [fn(&mut Fields); 11] = [
             |f| f.name = "   ".into(),
             |f| f.name = "a".repeat(MAX_NAME + 1),
             |f| f.name = "two\nlines".into(),
+            |f| f.name = "=?ISO-2022-JP?Q?=22=1B=24B=24*L=3EA0=1B=28B=2Ecom=22?=".into(),
+            |f| f.name = "=?utf-8?q?=E3=83=AA=E3=83=8D?=".into(),
+            |f| f.name = "みずほ銀行 <mailnews@mm.mizuhobank.co.jp>".into(),
+            |f| f.name = "<重要> みずほ銀行 <mailnews@mm.mizuhobank.co.jp>".into(),
             |f| f.website_url = Some("javascript:alert(1)".into()),
             |f| f.address_change_url = Some("example.com/address".into()),
             |f| f.source = String::new(),

@@ -1,5 +1,6 @@
 //! Pure matching engine between ledger services and cached Vaultwarden items.
 use crate::service::host_of;
+pub use crate::service::registrable_domain;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchStrength {
@@ -7,38 +8,6 @@ pub enum MatchStrength {
     Confirmed,
     /// Corporate suffix / punctuation / whitespace normalized match or substring variant.
     Suggested,
-}
-
-const TWO_LEVEL_SUFFIXES: &[&str] = &[
-    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "co.uk", "org.uk",
-    "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.kr", "com.cn", "com.tw",
-    "com.hk", "com.sg", "com.br", "com.mx", "co.in",
-];
-
-/// Extract the registrable domain (eTLD+1) from a lowercased hostname without `www.`.
-#[must_use]
-pub fn registrable_domain(host: &str) -> Option<String> {
-    if host.starts_with('[') || host.ends_with(']') {
-        return None;
-    }
-    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    // IPv4 address: all labels are digits.
-    if labels.iter().all(|l| l.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
-        if labels.len() >= 3 {
-            Some(format!("{}.{last_two}", labels[labels.len() - 3]))
-        } else {
-            None
-        }
-    } else {
-        Some(last_two)
-    }
 }
 
 /// Normalize full-width ASCII, case, and whitespace.
@@ -169,7 +138,7 @@ pub fn classify_match(
         (vc.as_str(), sc.as_str())
     };
     let shorter_len = shorter.chars().count();
-    let has_non_ascii = shorter.chars().any(|c| !c.is_ascii());
+    let has_non_ascii = !shorter.is_ascii();
     let long_enough = shorter_len >= 3 || (has_non_ascii && shorter_len >= 2);
     if long_enough && longer.contains(shorter) {
         return Some(MatchStrength::Suggested);

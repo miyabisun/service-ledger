@@ -303,7 +303,7 @@ impl Store {
     }
 
     /// Replace the cached `vault_items` set from a live Vaultwarden sync and re-infer links.
-    pub fn sync_vault_items(&self, items: Vec<VaultItemInput>) -> Result<SyncSummary, Error> {
+    pub fn sync_vault_items(&self, items: &[VaultItemInput]) -> Result<SyncSummary, Error> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
 
@@ -324,7 +324,7 @@ impl Store {
             }
         }
 
-        for item in &items {
+        for item in items {
             upsert_vault_item(&tx, &item.cipher_id, &item.name, &item.uris)?;
         }
 

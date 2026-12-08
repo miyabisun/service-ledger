@@ -667,7 +667,7 @@ fn schema_v1_migrates_cleanly_to_v2() {
     assert_eq!(svc.fields.name, "Legacy Service");
     assert!(svc.vault_links.is_empty());
     let summary = store
-        .sync_vault_items(vec![service_ledger::vaultwarden::VaultItemInput {
+        .sync_vault_items(&[service_ledger::vaultwarden::VaultItemInput {
             cipher_id: "legacy-cipher-1".into(),
             name: "Legacy Service".into(),
             uris: vec!["https://legacy.example.com".into()],

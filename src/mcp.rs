@@ -125,7 +125,7 @@ impl Ledger {
     }
 
     #[tool(
-        description = "Register a service the user contracts or uses. name and source (where you found it) are required. A service with the same name or the same website host is a duplicate: the error returns existing_id; update that record instead. Never pass passwords, account numbers or the user's address."
+        description = "Register a service the user contracts or uses. name and source (where you found it) are required. A service with the same name or the same website domain is a duplicate: the error returns existing_id; update that record instead. Never pass passwords, account numbers or the user's address."
     )]
     fn service_create(&self, Parameters(a): Parameters<NewService>) -> CallToolResult {
         answer(

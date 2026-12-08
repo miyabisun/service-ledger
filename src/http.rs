@@ -178,7 +178,7 @@ pub async fn vaultwarden_sync(
     let password = std::mem::take(&mut req.master_password);
     req.master_password.zeroize();
     let items = state.vaultwarden.sync(password).await?;
-    state.store.sync_vault_items(items).map(Json)
+    state.store.sync_vault_items(&items).map(Json)
 }
 
 pub async fn vaultwarden_items(

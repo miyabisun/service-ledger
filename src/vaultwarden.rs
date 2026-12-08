@@ -247,7 +247,7 @@ pub fn stretch_master_key(master_key: &[u8; 32]) -> SymmetricKey {
     }
 }
 
-/// Decrypt a Bitwarden symmetric CipherString (`0.iv|ct` or `2.iv|ct|mac`).
+/// Decrypt a Bitwarden symmetric `CipherString` (`0.iv|ct` or `2.iv|ct|mac`).
 pub fn decrypt_cipher_string(cipher_str: &str, key: &SymmetricKey) -> Result<Vec<u8>, String> {
     let (kind, rest) = cipher_str
         .split_once('.')
@@ -307,7 +307,7 @@ fn aes_cbc_decrypt(enc_key: &[u8; 32], iv: &[u8], ct: &[u8]) -> Result<Vec<u8>, 
         .map_err(|_| "AES-CBC decryption failed".to_owned())
 }
 
-/// Encrypt bytes into a type-2 (`AesCbc256_HmacSha256_B64`) CipherString.
+/// Encrypt bytes into a type-2 (`AesCbc256_HmacSha256_B64`) `CipherString`.
 /// Exposed for integration tests and mock Vaultwarden servers.
 #[must_use]
 pub fn encrypt_type2(plaintext: &[u8], iv: &[u8; 16], key: &SymmetricKey) -> String {
@@ -330,7 +330,7 @@ pub fn encrypt_type2(plaintext: &[u8], iv: &[u8; 16], key: &SymmetricKey) -> Str
     )
 }
 
-/// Decrypt a Bitwarden RSA CipherString (`3.ct` OAEP-SHA256 or `4.ct` OAEP-SHA1).
+/// Decrypt a Bitwarden RSA `CipherString` (`3.ct` OAEP-SHA256 or `4.ct` OAEP-SHA1).
 pub fn decrypt_rsa_cipher_string(
     cipher_str: &str,
     private_key: &PrivateKey,
@@ -736,7 +736,7 @@ impl Client {
         })
     }
 
-    /// Move ciphers to Vaultwarden trash via `PUT /api/ciphers/{id}/delete` (SoftSingle).
+    /// Move ciphers to Vaultwarden trash via `PUT /api/ciphers/{id}/delete` (`SoftSingle`).
     /// 404 is treated as idempotent success. Any auth/network error aborts immediately.
     pub async fn soft_delete_ciphers(&self, cipher_ids: &[String]) -> Result<(), Error> {
         if cipher_ids.is_empty() {
@@ -780,6 +780,55 @@ impl Client {
 mod tests {
     use super::*;
     use rsa::pkcs8::EncodePrivateKey;
+
+    fn make_org_fixtures(
+        user_key: &SymmetricKey,
+        ciphers: &mut Vec<SyncCipher>,
+    ) -> (Option<String>, Vec<SyncOrganization>) {
+        let mut rng = rand::rng();
+        let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_key = priv_key.to_public_key();
+        let der = priv_key.to_pkcs8_der().unwrap();
+        let enc_priv = encrypt_type2(der.as_bytes(), &[0x08; 16], user_key);
+
+        let org_key = SymmetricKey {
+            enc: [0x33; 32],
+            mac: Some([0x44; 32]),
+        };
+        let mut org_raw = Vec::with_capacity(64);
+        org_raw.extend_from_slice(&org_key.enc);
+        org_raw.extend_from_slice(&org_key.mac.unwrap());
+        let enc_org = pub_key
+            .encrypt(&mut rng, Oaep::<Sha1>::new(), &org_raw)
+            .unwrap();
+        let org_cipher_str = format!("4.{}", B64.encode(enc_org));
+
+        ciphers.push(SyncCipher {
+            id: "cipher-org-1".into(),
+            cipher_type: 1,
+            name: Some(encrypt_type2(b"Org Billing", &[0x09; 16], &org_key)),
+            key: None,
+            organization_id: Some("org-1".into()),
+            deleted_date: None,
+            login: Some(SyncLogin {
+                uris: Some(vec![SyncUri {
+                    uri: Some(encrypt_type2(
+                        b"https://billing.example.org/invoices",
+                        &[0x0a; 16],
+                        &org_key,
+                    )),
+                }]),
+            }),
+        });
+
+        (
+            Some(enc_priv),
+            vec![SyncOrganization {
+                id: "org-1".into(),
+                key: Some(org_cipher_str),
+            }],
+        )
+    }
 
     fn make_sync_payload(
         email: &str,
@@ -855,49 +904,7 @@ mod tests {
         ];
 
         let (private_key_enc, organizations) = if with_org {
-            let mut rng = rand::rng();
-            let priv_key = PrivateKey::new(&mut rng, 2048).unwrap();
-            let pub_key = priv_key.to_public_key();
-            let der = priv_key.to_pkcs8_der().unwrap();
-            let enc_priv = encrypt_type2(der.as_bytes(), &[0x08; 16], &user_key);
-
-            let org_key = SymmetricKey {
-                enc: [0x33; 32],
-                mac: Some([0x44; 32]),
-            };
-            let mut org_raw = Vec::with_capacity(64);
-            org_raw.extend_from_slice(&org_key.enc);
-            org_raw.extend_from_slice(&org_key.mac.unwrap());
-            let enc_org = pub_key
-                .encrypt(&mut rng, Oaep::<Sha1>::new(), &org_raw)
-                .unwrap();
-            let org_cipher_str = format!("4.{}", B64.encode(enc_org));
-
-            ciphers.push(SyncCipher {
-                id: "cipher-org-1".into(),
-                cipher_type: 1,
-                name: Some(encrypt_type2(b"Org Billing", &[0x09; 16], &org_key)),
-                key: None,
-                organization_id: Some("org-1".into()),
-                deleted_date: None,
-                login: Some(SyncLogin {
-                    uris: Some(vec![SyncUri {
-                        uri: Some(encrypt_type2(
-                            b"https://billing.example.org/invoices",
-                            &[0x0a; 16],
-                            &org_key,
-                        )),
-                    }]),
-                }),
-            });
-
-            (
-                Some(enc_priv),
-                vec![SyncOrganization {
-                    id: "org-1".into(),
-                    key: Some(org_cipher_str),
-                }],
-            )
+            make_org_fixtures(&user_key, &mut ciphers)
         } else {
             (None, vec![])
         };

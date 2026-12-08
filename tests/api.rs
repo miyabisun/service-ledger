@@ -211,6 +211,8 @@ async fn http_rejects_invalid_input_and_duplicates() {
     assert_eq!(status, StatusCode::CREATED);
     for body in [
         json!({"name": "", "source": "fixture"}),
+        json!({"name": "=?ISO-2022-JP?Q?=22=1B=24B=24*L=3EA0=1B=28B=2Ecom=22?=", "source": "fixture"}),
+        json!({"name": "みずほ銀行 <mailnews@mm.mizuhobank.co.jp>", "source": "fixture"}),
         json!({"name": "Script", "website_url": "javascript:alert(1)", "source": "fixture"}),
         json!({"name": "Credentials", "website_url": "https://user:pw@creds.example", "source": "fixture"}),
         json!({"name": "No source"}),
@@ -224,6 +226,7 @@ async fn http_rejects_invalid_input_and_duplicates() {
     for body in [
         json!({"name": " example MOBILE ", "source": "fixture"}),
         json!({"name": "Example Mobile Store", "website_url": "https://www.example.com/shop", "source": "fixture"}),
+        json!({"name": "Example Member Portal", "website_url": "https://member.example.com", "source": "fixture"}),
     ] {
         let (status, error) = ledger.json("POST", "/api/services", body).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -306,7 +309,7 @@ async fn bitwarden_listing_imports_once_without_secret_values() {
     let export = json!({"items": [{
         "type": 1, "name": "Example Books", "notes": "fictional-secret-note",
         "login": {"username": "fictional-user", "password": "fictional-password-123",
-                  "uris": [{"uri": "https://books.example.com/login?token=fictional-token"}]},
+                  "uris": [{"uri": "https://books.example.org/login?token=fictional-token"}]},
         "fields": [{"name": "pin", "value": "fictional-pin-9876"}]
     }]});
     let (_, result) = ledger
@@ -329,7 +332,7 @@ async fn bitwarden_listing_imports_once_without_secret_values() {
         stored.extend(std::fs::read(entry.unwrap().path()).unwrap());
     }
     let stored = String::from_utf8_lossy(&stored);
-    assert!(stored.contains("https://books.example.com"));
+    assert!(stored.contains("https://books.example.org"));
     for secret in [
         "fictional-password-123",
         "fictional-user",
