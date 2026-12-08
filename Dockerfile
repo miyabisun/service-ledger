@@ -29,6 +29,9 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim AS runtime
 WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=backend /app/target/release/service-ledger /usr/local/bin/service-ledger
 # One SQLite file in WAL mode (plus its -wal/-shm while open) under the data volume.
 RUN install -d -o 10001 -g 10001 /app/data

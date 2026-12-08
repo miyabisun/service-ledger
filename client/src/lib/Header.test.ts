@@ -1,5 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import Header from "./Header.svelte";
 import { THEME_STORAGE_KEY } from "./theme";
@@ -7,6 +13,7 @@ import { THEME_STORAGE_KEY } from "./theme";
 describe("Header menu and theme flow", () => {
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     window.localStorage.clear();
     delete document.documentElement.dataset.theme;
   });
@@ -89,5 +96,56 @@ describe("Header menu and theme flow", () => {
     await fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("radiogroup")).toBeNull();
     expect(document.activeElement).toBe(hamburger);
+  });
+
+  it("Vaultwarden 同期 modal submits master password and clears it after sync", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            configured: true,
+            public_url: "https://vault.sis.jp",
+            item_count: 0,
+            last_synced_at: null,
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            items: 5,
+            removed: 0,
+            confirmed: 3,
+            suggested: 1,
+            synced_at: "2026-12-08T03:00:00Z",
+          }),
+          { status: 200 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(Header);
+    await fireEvent.click(screen.getByRole("button", { name: "メニュー" }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Vaultwarden 同期" }),
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Vaultwarden 同期" });
+    expect(dialog).toBeTruthy();
+    const input = (await screen.findByLabelText(
+      "マスターパスワード",
+    )) as HTMLInputElement;
+    await fireEvent.input(input, { target: { value: "my-temp-secret" } });
+    await fireEvent.click(screen.getByRole("button", { name: "同期する" }));
+
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toContain(
+        "同期完了: 5 件",
+      ),
+    );
+    expect(input.value).toBe("");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/vaultwarden/sync");
   });
 });

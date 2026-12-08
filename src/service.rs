@@ -89,6 +89,78 @@ pub struct Fields {
     pub note: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultLinkStatus {
+    Confirmed,
+    Suggested,
+}
+
+impl VaultLinkStatus {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Suggested => "suggested",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "confirmed" => Some(Self::Confirmed),
+            "suggested" => Some(Self::Suggested),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultLinkSource {
+    Auto,
+    Manual,
+}
+
+impl VaultLinkSource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+/// A confirmed or suggested link to a Vaultwarden item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VaultLink {
+    pub cipher_id: String,
+    pub name: String,
+    pub uris: Vec<String>,
+    pub status: VaultLinkStatus,
+    pub source: VaultLinkSource,
+    pub url: String,
+}
+
+/// Non-secret summary of a cached Vaultwarden item for manual linking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VaultItemSummary {
+    pub cipher_id: String,
+    pub name: String,
+    pub uris: Vec<String>,
+    pub url: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Service {
     pub id: i64,
@@ -96,6 +168,7 @@ pub struct Service {
     pub fields: Fields,
     pub created_at: String,
     pub updated_at: String,
+    pub vault_links: Vec<VaultLink>,
 }
 
 /// A new registration from HTTP or MCP. Unknown keys (e.g. password) are rejected.

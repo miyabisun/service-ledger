@@ -1,6 +1,6 @@
 //! The ledger database: one `SQLite` file in WAL mode, so `VACUUM INTO` can copy it while the server runs.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Mutex, MutexGuard},
 };
@@ -11,14 +11,41 @@ use serde::Serialize;
 use crate::{
     Error,
     bitwarden::{self, Candidate},
-    service::{AddressStatus, ChangeMethod, Fields, Patch, Service, like_pattern, same_service},
+    service::{
+        AddressStatus, ChangeMethod, Fields, Patch, Service, VaultItemSummary, VaultLink,
+        VaultLinkSource, VaultLinkStatus, like_pattern, same_service,
+    },
+    vault_match::{MatchStrength, classify_match},
+    vaultwarden::{DEFAULT_PUBLIC_URL, VaultItemInput},
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const COLUMNS: &str = "id, name, website_url, address_change_url, change_method, \
     address_status, source, note, created_at, updated_at";
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub const IMPORT_SOURCE: &str = "Bitwarden";
+
+const VAULT_TABLES_DDL: &str = "
+    CREATE TABLE vault_items (
+        cipher_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        uris_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE TABLE service_vault_links (
+        service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+        cipher_id TEXT NOT NULL REFERENCES vault_items(cipher_id) ON DELETE CASCADE,
+        status TEXT NOT NULL CHECK (status IN ('confirmed', 'suggested', 'rejected')),
+        source TEXT NOT NULL CHECK (source IN ('auto', 'manual')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (service_id, cipher_id)
+    );
+    CREATE INDEX service_vault_links_cipher ON service_vault_links (cipher_id);
+    CREATE TABLE vault_sync_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_synced_at TEXT
+    );
+";
 
 #[derive(Default)]
 pub struct Filter {
@@ -41,13 +68,27 @@ pub struct ImportResult {
     pub skipped: usize,
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub items: usize,
+    pub removed: usize,
+    pub confirmed: usize,
+    pub suggested: usize,
+    pub synced_at: String,
+}
+
 pub struct Store {
     // ponytail: one serialized connection; a pool only if measured contention warrants it.
     connection: Mutex<Connection>,
+    public_url: String,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with_public_url(path, DEFAULT_PUBLIC_URL)
+    }
+
+    pub fn open_with_public_url(path: &Path, public_url: &str) -> Result<Self, Error> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
@@ -60,6 +101,7 @@ impl Store {
 
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         let mode: String = connection.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             tracing::error!(%mode, "SQLite refused WAL mode");
@@ -84,6 +126,13 @@ impl Store {
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX services_address_status ON services (address_status);
+                {VAULT_TABLES_DDL}
+                PRAGMA user_version = {SCHEMA_VERSION};
+                COMMIT;"
+            ))?,
+            1 => connection.execute_batch(&format!(
+                "BEGIN;
+                {VAULT_TABLES_DDL}
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
             ))?,
@@ -95,6 +144,7 @@ impl Store {
         }
         Ok(Self {
             connection: Mutex::new(connection),
+            public_url: public_url.trim_end_matches('/').to_owned(),
         })
     }
 
@@ -119,13 +169,14 @@ impl Store {
             OR address_change_url LIKE ?1 ESCAPE '\\' OR source LIKE ?1 ESCAPE '\\' \
             OR note LIKE ?1 ESCAPE '\\') AND (?2 IS NULL OR change_method = ?2)";
         let connection = self.lock();
-        let services = connection
+        let mut services = connection
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM services WHERE {matches} \
                  AND (?3 IS NULL OR address_status = ?3) ORDER BY name COLLATE NOCASE, id"
             ))?
             .query_map(params![pattern, method, status], service)?
             .collect::<Result<Vec<_>, _>>()?;
+        attach_vault_links(&connection, &self.public_url, &mut services)?;
         let mut counts: BTreeMap<&'static str, i64> = [
             AddressStatus::Old,
             AddressStatus::Changed,
@@ -146,7 +197,7 @@ impl Store {
     }
 
     pub fn get(&self, id: i64) -> Result<Service, Error> {
-        get(&self.lock(), id)
+        get_with_links(&self.lock(), &self.public_url, id)
     }
 
     pub fn create(&self, fields: &Fields) -> Result<Service, Error> {
@@ -156,7 +207,8 @@ impl Store {
             return Err(Error::Duplicate(existing));
         }
         let id = insert(&tx, fields)?;
-        let created = get(&tx, id)?;
+        recompute_links_for_service(&tx, id, &fields.name, fields.website_url.as_deref())?;
+        let created = get_with_links(&tx, &self.public_url, id)?;
         tx.commit()?;
         Ok(created)
     }
@@ -186,7 +238,8 @@ impl Store {
                 fields.note,
             ],
         )?;
-        let updated = get(&tx, id)?;
+        recompute_links_for_service(&tx, id, &fields.name, fields.website_url.as_deref())?;
+        let updated = get_with_links(&tx, &self.public_url, id)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -201,10 +254,18 @@ impl Store {
         }
     }
 
-    /// Create every new service from a vault listing in one transaction.
+    /// Create every new service from a vault listing in one transaction, while also caching
+    /// every entry that carries a `cipher_id` into `vault_items` and inferring links.
     pub fn import(&self, candidates: Vec<Candidate>) -> Result<ImportResult, Error> {
         let mut connection = self.lock();
         let tx = connection.transaction()?;
+        let mut upserted_vault = false;
+        for candidate in &candidates {
+            if let Some(cipher_id) = candidate.cipher_id.as_deref() {
+                upsert_vault_item(&tx, cipher_id, &candidate.name, &candidate.uris)?;
+                upserted_vault = true;
+            }
+        }
         let existing = identities(&tx)?;
         let (create, duplicates) = bitwarden::plan(
             existing.iter().map(|(_, n, u)| (n.as_str(), u.as_deref())),
@@ -234,9 +295,380 @@ impl Store {
                 Err(_) => result.skipped += 1,
             }
         }
+        if upserted_vault || result.created > 0 {
+            recompute_all_links(&tx)?;
+        }
         tx.commit()?;
         Ok(result)
     }
+
+    /// Replace the cached `vault_items` set from a live Vaultwarden sync and re-infer links.
+    pub fn sync_vault_items(&self, items: Vec<VaultItemInput>) -> Result<SyncSummary, Error> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+
+        let incoming_ids: HashSet<&str> = items.iter().map(|i| i.cipher_id.as_str()).collect();
+        let existing_ids: Vec<String> = tx
+            .prepare_cached("SELECT cipher_id FROM vault_items")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut removed = 0;
+        for old_id in existing_ids {
+            if !incoming_ids.contains(old_id.as_str()) {
+                tx.execute(
+                    "DELETE FROM vault_items WHERE cipher_id = ?1",
+                    params![old_id],
+                )?;
+                removed += 1;
+            }
+        }
+
+        for item in &items {
+            upsert_vault_item(&tx, &item.cipher_id, &item.name, &item.uris)?;
+        }
+
+        tx.execute(
+            &format!(
+                "INSERT INTO vault_sync_state (id, last_synced_at) VALUES (1, {NOW})
+                 ON CONFLICT(id) DO UPDATE SET last_synced_at = {NOW}"
+            ),
+            [],
+        )?;
+        let synced_at: String = tx.query_row(
+            "SELECT last_synced_at FROM vault_sync_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )?;
+
+        recompute_all_links(&tx)?;
+
+        let confirmed: i64 = tx.query_row(
+            "SELECT count(*) FROM service_vault_links WHERE status = 'confirmed'",
+            [],
+            |r| r.get(0),
+        )?;
+        let suggested: i64 = tx.query_row(
+            "SELECT count(*) FROM service_vault_links WHERE status = 'suggested'",
+            [],
+            |r| r.get(0),
+        )?;
+
+        tx.commit()?;
+        Ok(SyncSummary {
+            items: items.len(),
+            removed,
+            confirmed: usize::try_from(confirmed).unwrap_or(0),
+            suggested: usize::try_from(suggested).unwrap_or(0),
+            synced_at,
+        })
+    }
+
+    pub fn vault_status(&self) -> Result<(usize, Option<String>), Error> {
+        let connection = self.lock();
+        let count: i64 =
+            connection.query_row("SELECT count(*) FROM vault_items", [], |r| r.get(0))?;
+        let last_synced_at: Option<String> = connection
+            .query_row(
+                "SELECT last_synced_at FROM vault_sync_state WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok((usize::try_from(count).unwrap_or(0), last_synced_at))
+    }
+
+    pub fn list_vault_items(&self, query: Option<&str>) -> Result<Vec<VaultItemSummary>, Error> {
+        let pattern = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(like_pattern);
+        let connection = self.lock();
+        let mut stmt = connection.prepare_cached(
+            "SELECT cipher_id, name, uris_json FROM vault_items
+             WHERE (?1 IS NULL OR name LIKE ?1 ESCAPE '\\' OR uris_json LIKE ?1 ESCAPE '\\')
+             ORDER BY name COLLATE NOCASE, cipher_id",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern], |row| {
+                let cipher_id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let uris_json: String = row.get(2)?;
+                let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+                let url = format!("{}/#/vault?itemId={cipher_id}", self.public_url);
+                Ok(VaultItemSummary {
+                    cipher_id,
+                    name,
+                    uris,
+                    url,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Confirm a suggested link or manually link a cached Vaultwarden item to a service.
+    pub fn confirm_vault_link(&self, service_id: i64, cipher_id: &str) -> Result<Service, Error> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let _ = get(&tx, service_id)?;
+        let item_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM vault_items WHERE cipher_id = ?1",
+                params![cipher_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !item_exists {
+            return Err(Error::NotFound);
+        }
+        tx.execute(
+            &format!(
+                "INSERT INTO service_vault_links (service_id, cipher_id, status, source, updated_at)
+                 VALUES (?1, ?2, 'confirmed', 'manual', {NOW})
+                 ON CONFLICT(service_id, cipher_id) DO UPDATE SET
+                   status = 'confirmed', source = 'manual', updated_at = {NOW}"
+            ),
+            params![service_id, cipher_id],
+        )?;
+        let updated = get_with_links(&tx, &self.public_url, service_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Unlink or dismiss a Vaultwarden item from a service (recorded as manual rejection so
+    /// subsequent syncs do not re-add it automatically).
+    pub fn unlink_vault_link(&self, service_id: i64, cipher_id: &str) -> Result<Service, Error> {
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        let _ = get(&tx, service_id)?;
+        let item_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM vault_items WHERE cipher_id = ?1",
+                params![cipher_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if item_exists {
+            tx.execute(
+                &format!(
+                    "INSERT INTO service_vault_links (service_id, cipher_id, status, source, updated_at)
+                     VALUES (?1, ?2, 'rejected', 'manual', {NOW})
+                     ON CONFLICT(service_id, cipher_id) DO UPDATE SET
+                       status = 'rejected', source = 'manual', updated_at = {NOW}"
+                ),
+                params![service_id, cipher_id],
+            )?;
+        }
+        let updated = get_with_links(&tx, &self.public_url, service_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Return confirmed `cipher_id`s for a service (returns `NotFound` if service does not exist).
+    pub fn confirmed_cipher_ids(&self, service_id: i64) -> Result<Vec<String>, Error> {
+        let connection = self.lock();
+        let _ = get(&connection, service_id)?;
+        let ids = connection
+            .prepare_cached(
+                "SELECT cipher_id FROM service_vault_links
+                 WHERE service_id = ?1 AND status = 'confirmed'
+                 ORDER BY cipher_id",
+            )?
+            .query_map(params![service_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Remove ciphers from local `vault_items` after Vaultwarden soft-deleted them.
+    pub fn remove_vault_items(&self, cipher_ids: &[String]) -> Result<(), Error> {
+        if cipher_ids.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        for cipher_id in cipher_ids {
+            tx.execute(
+                "DELETE FROM vault_items WHERE cipher_id = ?1",
+                params![cipher_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn upsert_vault_item(
+    connection: &Connection,
+    cipher_id: &str,
+    name: &str,
+    uris: &[String],
+) -> Result<(), Error> {
+    let uris_json = serde_json::to_string(uris).unwrap_or_else(|_| "[]".to_owned());
+    connection.execute(
+        &format!(
+            "INSERT INTO vault_items (cipher_id, name, uris_json, updated_at)
+             VALUES (?1, ?2, ?3, {NOW})
+             ON CONFLICT(cipher_id) DO UPDATE SET
+               name = excluded.name,
+               uris_json = excluded.uris_json,
+               updated_at = {NOW}"
+        ),
+        params![cipher_id, name, uris_json],
+    )?;
+    Ok(())
+}
+
+struct CachedVaultItem {
+    cipher_id: String,
+    name: String,
+    uris: Vec<String>,
+}
+
+fn load_vault_items(connection: &Connection) -> Result<Vec<CachedVaultItem>, Error> {
+    let items = connection
+        .prepare_cached("SELECT cipher_id, name, uris_json FROM vault_items")?
+        .query_map([], |r| {
+            let cipher_id: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            let uris_json: String = r.get(2)?;
+            let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+            Ok(CachedVaultItem {
+                cipher_id,
+                name,
+                uris,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(items)
+}
+
+fn recompute_links_for_service_with_items(
+    connection: &Connection,
+    service_id: i64,
+    service_name: &str,
+    service_website_url: Option<&str>,
+    vault_items: &[CachedVaultItem],
+) -> Result<(), Error> {
+    let manual_ciphers: HashSet<String> = connection
+        .prepare_cached(
+            "SELECT cipher_id FROM service_vault_links WHERE service_id = ?1 AND source = 'manual'",
+        )?
+        .query_map(params![service_id], |r| r.get(0))?
+        .collect::<Result<HashSet<_>, _>>()?;
+
+    connection.execute(
+        "DELETE FROM service_vault_links WHERE service_id = ?1 AND source = 'auto'",
+        params![service_id],
+    )?;
+
+    for item in vault_items {
+        if manual_ciphers.contains(&item.cipher_id) {
+            continue;
+        }
+        if let Some(strength) =
+            classify_match(service_name, service_website_url, &item.name, &item.uris)
+        {
+            let status = match strength {
+                MatchStrength::Confirmed => "confirmed",
+                MatchStrength::Suggested => "suggested",
+            };
+            connection.execute(
+                &format!(
+                    "INSERT INTO service_vault_links (service_id, cipher_id, status, source, updated_at)
+                     VALUES (?1, ?2, ?3, 'auto', {NOW})"
+                ),
+                params![service_id, item.cipher_id, status],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn recompute_links_for_service(
+    connection: &Connection,
+    service_id: i64,
+    service_name: &str,
+    service_website_url: Option<&str>,
+) -> Result<(), Error> {
+    let vault_items = load_vault_items(connection)?;
+    if vault_items.is_empty() {
+        return Ok(());
+    }
+    recompute_links_for_service_with_items(
+        connection,
+        service_id,
+        service_name,
+        service_website_url,
+        &vault_items,
+    )
+}
+
+fn recompute_all_links(connection: &Connection) -> Result<(), Error> {
+    let vault_items = load_vault_items(connection)?;
+    let services = identities(connection)?;
+    for (service_id, name, website_url) in services {
+        recompute_links_for_service_with_items(
+            connection,
+            service_id,
+            &name,
+            website_url.as_deref(),
+            &vault_items,
+        )?;
+    }
+    Ok(())
+}
+
+fn attach_vault_links(
+    connection: &Connection,
+    public_url: &str,
+    services: &mut [Service],
+) -> Result<(), Error> {
+    if services.is_empty() {
+        return Ok(());
+    }
+    let mut by_service: HashMap<i64, Vec<VaultLink>> = HashMap::new();
+    let mut stmt = connection.prepare_cached(
+        "SELECT l.service_id, l.cipher_id, v.name, v.uris_json, l.status, l.source
+         FROM service_vault_links l
+         JOIN vault_items v ON v.cipher_id = l.cipher_id
+         WHERE l.status IN ('confirmed', 'suggested')
+         ORDER BY CASE l.status WHEN 'confirmed' THEN 0 ELSE 1 END, v.name COLLATE NOCASE, l.cipher_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let service_id: i64 = row.get(0)?;
+        let cipher_id: String = row.get(1)?;
+        let name: String = row.get(2)?;
+        let uris_json: String = row.get(3)?;
+        let status_str: String = row.get(4)?;
+        let source_str: String = row.get(5)?;
+        let Some(status) = VaultLinkStatus::parse(&status_str) else {
+            continue;
+        };
+        let Some(source) = VaultLinkSource::parse(&source_str) else {
+            continue;
+        };
+        let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+        let url = format!("{public_url}/#/vault?itemId={cipher_id}");
+        by_service.entry(service_id).or_default().push(VaultLink {
+            cipher_id,
+            name,
+            uris,
+            status,
+            source,
+            url,
+        });
+    }
+    for svc in services {
+        if let Some(links) = by_service.remove(&svc.id) {
+            svc.vault_links = links;
+        }
+    }
+    Ok(())
 }
 
 fn service(row: &Row<'_>) -> rusqlite::Result<Service> {
@@ -254,6 +686,7 @@ fn service(row: &Row<'_>) -> rusqlite::Result<Service> {
         },
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+        vault_links: Vec::new(),
     })
 }
 
@@ -266,6 +699,14 @@ fn get(connection: &Connection, id: i64) -> Result<Service, Error> {
         )
         .optional()?
         .ok_or(Error::NotFound)
+}
+
+fn get_with_links(connection: &Connection, public_url: &str, id: i64) -> Result<Service, Error> {
+    let mut svc = get(connection, id)?;
+    let mut slice = [svc];
+    attach_vault_links(connection, public_url, &mut slice)?;
+    svc = slice.into_iter().next().expect("single element");
+    Ok(svc)
 }
 
 fn insert(connection: &Connection, fields: &Fields) -> Result<i64, Error> {

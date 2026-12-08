@@ -1,5 +1,39 @@
 import type { AddressStatus, ChangeMethod } from "./services";
 
+export type VaultLinkStatus = "confirmed" | "suggested";
+export type VaultLinkSource = "auto" | "manual";
+
+export interface VaultLink {
+  cipher_id: string;
+  name: string;
+  uris: string[];
+  status: VaultLinkStatus;
+  source: VaultLinkSource;
+  url: string;
+}
+
+export interface VaultItemSummary {
+  cipher_id: string;
+  name: string;
+  uris: string[];
+  url: string;
+}
+
+export interface VaultStatus {
+  configured: boolean;
+  public_url: string;
+  item_count: number;
+  last_synced_at: string | null;
+}
+
+export interface VaultSyncResult {
+  items: number;
+  removed: number;
+  confirmed: number;
+  suggested: number;
+  synced_at: string;
+}
+
 export interface Service {
   id: number;
   name: string;
@@ -11,9 +45,13 @@ export interface Service {
   note: string;
   created_at: string;
   updated_at: string;
+  vault_links: VaultLink[];
 }
 
-export type ServiceFields = Omit<Service, "id" | "created_at" | "updated_at">;
+export type ServiceFields = Omit<
+  Service,
+  "id" | "created_at" | "updated_at" | "vault_links"
+>;
 
 export interface ServiceList {
   services: Service[];
@@ -84,6 +122,58 @@ export function updateService(
   });
 }
 
-export function deleteService(id: number): Promise<void> {
-  return request(`/api/services/${id}`, { method: "DELETE" });
+export function deleteService(
+  id: number,
+  options?: { trashVaultItems?: boolean },
+): Promise<void> {
+  const query = options?.trashVaultItems ? "?trash_vault_items=true" : "";
+  return request(`/api/services/${id}${query}`, { method: "DELETE" });
+}
+
+export function fetchVaultStatus(signal?: AbortSignal): Promise<VaultStatus> {
+  return request("/api/vaultwarden/status", { signal });
+}
+
+export function syncVaultwarden(
+  masterPassword: string,
+): Promise<VaultSyncResult> {
+  return request("/api/vaultwarden/sync", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ master_password: masterPassword }),
+  });
+}
+
+export function fetchVaultItems(
+  q?: string,
+  signal?: AbortSignal,
+): Promise<{ items: VaultItemSummary[] }> {
+  const search = new URLSearchParams();
+  if (q && q.trim()) {
+    search.set("q", q.trim());
+  }
+  const query = search.toString();
+  return request(`/api/vaultwarden/items${query ? `?${query}` : ""}`, {
+    signal,
+  });
+}
+
+export function confirmVaultLink(
+  serviceId: number,
+  cipherId: string,
+): Promise<Service> {
+  return request(
+    `/api/services/${serviceId}/vault-links/${encodeURIComponent(cipherId)}`,
+    { method: "PUT" },
+  );
+}
+
+export function unlinkVaultLink(
+  serviceId: number,
+  cipherId: string,
+): Promise<Service> {
+  return request(
+    `/api/services/${serviceId}/vault-links/${encodeURIComponent(cipherId)}`,
+    { method: "DELETE" },
+  );
 }

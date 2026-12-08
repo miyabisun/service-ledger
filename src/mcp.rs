@@ -47,6 +47,15 @@ pub struct Id {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Delete {
+    pub id: i64,
+    /// When true, also move confirmed linked Vaultwarden ciphers to trash (Soft Delete). Defaults to false.
+    #[serde(default)]
+    pub trash_vault_items: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Update {
     pub id: i64,
     /// Fields to change (nested so unknown keys are rejected, not ignored).
@@ -70,15 +79,15 @@ fn to_value(value: impl serde::Serialize) -> Value {
 
 #[derive(Clone)]
 struct Ledger {
-    store: AppState,
+    state: AppState,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl Ledger {
-    fn new(store: AppState) -> Self {
+    fn new(state: AppState) -> Self {
         Self {
-            store,
+            state,
             tool_router: Self::tool_router(),
         }
     }
@@ -97,7 +106,7 @@ impl Ledger {
                 a.address_status.as_deref(),
                 a.change_method.as_deref(),
             )?;
-            let found = self.store.search(&filter)?;
+            let found = self.state.store.search(&filter)?;
             let total = found.services.len();
             let offset = a.offset.unwrap_or(0).min(total);
             let end = offset.saturating_add(limit).min(total);
@@ -112,7 +121,7 @@ impl Ledger {
 
     #[tool(description = "Read one service by id.")]
     fn service_get(&self, Parameters(a): Parameters<Id>) -> CallToolResult {
-        answer(self.store.get(a.id).map(to_value))
+        answer(self.state.store.get(a.id).map(to_value))
     }
 
     #[tool(
@@ -122,7 +131,7 @@ impl Ledger {
         answer(
             a.validate()
                 .map_err(Error::Invalid)
-                .and_then(|fields| self.store.create(&fields))
+                .and_then(|fields| self.state.store.create(&fields))
                 .map(to_value),
         )
     }
@@ -131,16 +140,17 @@ impl Ledger {
         description = "Update a service by id with {id, changes: {...}}. Fields omitted from changes stay unchanged; website_url or address_change_url null clears it. Set address_status to changed after the address change is done."
     )]
     fn service_update(&self, Parameters(a): Parameters<Update>) -> CallToolResult {
-        answer(self.store.update(a.id, a.changes).map(to_value))
+        answer(self.state.store.update(a.id, a.changes).map(to_value))
     }
 
-    #[tool(description = "Delete a service by id. It cannot be undone.")]
-    fn service_delete(&self, Parameters(a): Parameters<Id>) -> CallToolResult {
-        answer(
-            self.store
-                .delete(a.id)
-                .map(|()| json!({"ok": true, "id": a.id, "deleted": true})),
-        )
+    #[tool(
+        description = "Delete a service by id. Set trash_vault_items=true to also move confirmed linked Vaultwarden ciphers to trash (Soft Delete). Deleting the ledger record cannot be undone."
+    )]
+    async fn service_delete(&self, Parameters(a): Parameters<Delete>) -> CallToolResult {
+        let trash = a.trash_vault_items.unwrap_or(false);
+        answer(self.state.delete_service(a.id, trash).await.map(
+            |()| json!({"ok": true, "id": a.id, "deleted": true, "trashed_vault_items": trash}),
+        ))
     }
 }
 
@@ -155,8 +165,8 @@ impl ServerHandler for Ledger {
     }
 }
 
-pub fn endpoint<S: Clone + Send + Sync + 'static>(store: &AppState) -> Router<S> {
-    let ledger = Ledger::new(Arc::clone(store));
+pub fn endpoint<S: Clone + Send + Sync + 'static>(state: &AppState) -> Router<S> {
+    let ledger = Ledger::new(Arc::clone(state));
     let service = StreamableHttpService::new(
         move || Ok(ledger.clone()),
         Arc::new(LocalSessionManager::default()),

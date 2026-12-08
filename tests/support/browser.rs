@@ -548,6 +548,21 @@ impl Page {
             .await;
         }
     }
+    /// Captures the current viewport as a PNG file.
+    pub async fn screenshot(&self, path: &std::path::Path) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let result = self
+            .cdp("Page.captureScreenshot", json!({"format": "png"}))
+            .await;
+        let data = result["data"]
+            .as_str()
+            .expect("captureScreenshot returns base64 data");
+        let bytes = B64.decode(data).expect("valid base64 PNG");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
 }
 
 impl Drop for Page {

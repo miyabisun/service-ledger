@@ -23,6 +23,7 @@ function service(overrides: Partial<Service>): Service {
     note: "",
     created_at: "2026-09-26T00:00:00Z",
     updated_at: "2026-09-26T00:00:00Z",
+    vault_links: [],
     ...overrides,
   };
 }
@@ -236,5 +237,71 @@ describe("Home", () => {
     });
     document.dispatchEvent(new Event("visibilitychange"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows Vaultwarden link status, record name, and direct external link", async () => {
+    const linked = [
+      service({
+        id: 1,
+        name: "Example Mobile",
+        vault_links: [
+          {
+            cipher_id: "cid-1",
+            name: "Example Mobile Main",
+            uris: ["https://www.example.com"],
+            status: "confirmed",
+            source: "auto",
+            url: "https://vault.sis.jp/#/vault?itemId=cid-1",
+          },
+          {
+            cipher_id: "cid-2",
+            name: "Example Mobile Sub",
+            uris: ["https://www.example.com"],
+            status: "confirmed",
+            source: "auto",
+            url: "https://vault.sis.jp/#/vault?itemId=cid-2",
+          },
+        ],
+      }),
+      service({
+        id: 2,
+        name: "株式会社サンプル電力",
+        vault_links: [
+          {
+            cipher_id: "cid-3",
+            name: "サンプル電力",
+            uris: [],
+            status: "suggested",
+            source: "auto",
+            url: "https://vault.sis.jp/#/vault?itemId=cid-3",
+          },
+        ],
+      }),
+      service({
+        id: 3,
+        name: "Example Water",
+        vault_links: [],
+      }),
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(listResponse(linked)),
+    );
+    render(Home);
+    await waitFor(() => expect(listContainer().dataset.state).toBe("success"));
+
+    expect(screen.getByText("紐付け済み")).toBeTruthy();
+    expect(screen.getByText("他 1 件")).toBeTruthy();
+    const vwLink = screen.getByRole("link", {
+      name: "Example Mobile の Vaultwarden レコード (Example Mobile Main) を開く (新しいタブ)",
+    });
+    expect(vwLink.getAttribute("href")).toBe(
+      "https://vault.sis.jp/#/vault?itemId=cid-1",
+    );
+    expect(vwLink.getAttribute("target")).toBe("_blank");
+    expect(vwLink.getAttribute("rel")).toBe("noopener noreferrer");
+
+    expect(screen.getByText("推論候補あり")).toBeTruthy();
+    expect(screen.getByText(/未紐付け/)).toBeTruthy();
   });
 });

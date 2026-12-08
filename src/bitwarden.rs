@@ -1,7 +1,7 @@
-//! Bitwarden vault listings: keep only each entry's name and website origin.
+//! Bitwarden vault listings: keep only each entry's `cipher_id`, name and website origins.
 //!
-//! Accepted shapes: `rbw list --raw` (an array of `{name, uris: [..], type, ..}`) and the
-//! official `bw export --format json` (`{"items": [{name, login: {uris: [{uri}]}, ..}]}`).
+//! Accepted shapes: `rbw list --raw` (an array of `{id, name, uris: [..], type, ..}`) and the
+//! official `bw export --format json` (`{"items": [{id, name, login: {uris: [{uri}]}, ..}]}`).
 //! Every other key (user, password, notes, fields, totp, folder …) is never read.
 use serde_json::Value;
 
@@ -9,8 +9,10 @@ use crate::service::{origin_of, same_service};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Candidate {
+    pub cipher_id: Option<String>,
     pub name: String,
     pub website_url: Option<String>,
+    pub uris: Vec<String>,
 }
 
 const NOT_A_LISTING: &str =
@@ -38,18 +40,33 @@ pub fn parse(text: &str) -> Result<Vec<Candidate>, String> {
         if name.is_empty() {
             continue;
         }
-        let uris = item
+        let cipher_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let raw_uris = item
             .get("uris")
             .or_else(|| item.get("login").and_then(|login| login.get("uris")));
-        let website_url = uris
+        let mut uris = Vec::new();
+        for origin in raw_uris
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(|uri| uri.as_str().or_else(|| uri.get("uri")?.as_str()))
-            .find_map(|uri| origin_of(uri.trim()));
+            .filter_map(|uri| origin_of(uri.trim()))
+        {
+            if !uris.contains(&origin) {
+                uris.push(origin);
+            }
+        }
+        let website_url = uris.first().cloned();
         candidates.push(Candidate {
+            cipher_id,
             name: name.to_owned(),
             website_url,
+            uris,
         });
     }
     Ok(candidates)
@@ -101,7 +118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rbw_list_raw_keeps_name_and_origin_only() {
+    fn rbw_list_raw_keeps_id_name_and_origin_only() {
         let text = r#"[
           {"id":"1","name":"Example Mobile","user":"someone@example.com","folder":null,
            "uris":["androidapp://com.example.mobile","https://www.example.com/login?session=abc"],"type":"Login"},
@@ -115,16 +132,22 @@ mod tests {
             parse(text).unwrap(),
             vec![
                 Candidate {
+                    cipher_id: Some("1".into()),
                     name: "Example Mobile".into(),
-                    website_url: Some("https://www.example.com".into())
+                    website_url: Some("https://www.example.com".into()),
+                    uris: vec!["https://www.example.com".into()],
                 },
                 Candidate {
+                    cipher_id: Some("2".into()),
                     name: "Example Power".into(),
-                    website_url: None
+                    website_url: None,
+                    uris: vec![],
                 },
                 Candidate {
+                    cipher_id: Some("4".into()),
                     name: "Example Card".into(),
-                    website_url: Some("https://card.example.net".into())
+                    website_url: Some("https://card.example.net".into()),
+                    uris: vec!["https://card.example.net".into()],
                 },
             ]
         );
@@ -133,19 +156,21 @@ mod tests {
     #[test]
     fn official_export_ignores_secret_values() {
         let text = r#"{"encrypted":false,"items":[
-          {"type":1,"name":"Example Books","notes":"secret note",
+          {"id":"uuid-books-1","type":1,"name":"Example Books","notes":"secret note",
            "login":{"username":"u","password":"hunter2","totp":"otpauth://x",
                     "uris":[{"match":null,"uri":"https://user:pw@books.example.com/a"},
                             {"match":null,"uri":"https://books.example.com/member"}]},
            "fields":[{"name":"pin","value":"1234"}]},
-          {"type":2,"name":"A secure note","notes":"x"}
+          {"id":"uuid-note-2","type":2,"name":"A secure note","notes":"x"}
         ]}"#;
         let parsed = parse(text).unwrap();
         assert_eq!(
             parsed,
             vec![Candidate {
+                cipher_id: Some("uuid-books-1".into()),
                 name: "Example Books".into(),
-                website_url: Some("https://books.example.com".into())
+                website_url: Some("https://books.example.com".into()),
+                uris: vec!["https://books.example.com".into()],
             }]
         );
         let debug = format!("{parsed:?}");
@@ -173,24 +198,34 @@ mod tests {
     fn plan_skips_existing_and_in_file_duplicates() {
         let candidates = vec![
             Candidate {
+                cipher_id: Some("c1".into()),
                 name: "Example Mobile".into(),
                 website_url: Some("https://example.com".into()),
+                uris: vec!["https://example.com".into()],
             },
             Candidate {
+                cipher_id: Some("c2".into()),
                 name: "example mobile".into(),
                 website_url: None,
+                uris: vec![],
             },
             Candidate {
+                cipher_id: Some("c3".into()),
                 name: "Example Shop".into(),
                 website_url: Some("https://www.shop.example.org".into()),
+                uris: vec!["https://www.shop.example.org".into()],
             },
             Candidate {
+                cipher_id: Some("c4".into()),
                 name: "Example Shop (second account)".into(),
                 website_url: Some("https://shop.example.org".into()),
+                uris: vec!["https://shop.example.org".into()],
             },
             Candidate {
+                cipher_id: Some("c5".into()),
                 name: "Example Water".into(),
                 website_url: None,
+                uris: vec![],
             },
         ];
         let existing = [

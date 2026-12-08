@@ -14,14 +14,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let db_path = std::env::var_os("DB_PATH")
         .filter(|path| !path.is_empty())
         .map_or_else(|| PathBuf::from("data/service-ledger.db"), PathBuf::from);
-    let store = service_ledger::Store::open(&db_path)
+    let vw_config = service_ledger::vaultwarden::Config::from_env();
+    let store = service_ledger::Store::open_with_public_url(&db_path, &vw_config.public_url)
         .map_err(|_| format!("cannot open the SQLite database at {}", db_path.display()))?;
     let listener = TcpListener::bind(bind_addr).await?;
-    info!(%bind_addr, db_path = %db_path.display(), "server listening");
+    info!(
+        %bind_addr,
+        db_path = %db_path.display(),
+        vaultwarden_configured = vw_config.is_configured(),
+        "server listening"
+    );
 
-    axum::serve(listener, service_ledger::app(store))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        service_ledger::app_with_vaultwarden(store, vw_config),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     info!("server stopped");
     Ok(())

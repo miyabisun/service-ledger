@@ -6,22 +6,53 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zeroize::Zeroize;
 
 use crate::{
-    Error, bitwarden,
-    db::{Filter, ImportResult, SearchResult, Store},
-    service::{AddressStatus, ChangeMethod, NewService, Patch, Service},
+    AppContext, Error, bitwarden,
+    db::{Filter, ImportResult, SearchResult, SyncSummary},
+    service::{AddressStatus, ChangeMethod, NewService, Patch, Service, VaultItemSummary},
 };
 
-pub type AppState = Arc<Store>;
+pub type AppState = Arc<AppContext>;
 
 #[derive(Deserialize)]
 pub struct ListQuery {
     q: Option<String>,
     address_status: Option<String>,
     change_method: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteQuery {
+    #[serde(default)]
+    trash_vault_items: bool,
+}
+
+#[derive(Deserialize)]
+pub struct VaultItemsQuery {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSyncRequest {
+    master_password: String,
+}
+
+#[derive(Serialize)]
+pub struct VaultStatusResponse {
+    pub configured: bool,
+    pub public_url: String,
+    pub item_count: usize,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct VaultItemsResponse {
+    pub items: Vec<VaultItemSummary>,
 }
 
 /// Build a filter from wire values; empty strings mean "any".
@@ -67,7 +98,7 @@ pub async fn api_health() -> Json<Value> {
 }
 
 pub async fn list(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<SearchResult>, Error> {
     let filter = filter(
@@ -75,46 +106,101 @@ pub async fn list(
         query.address_status.as_deref(),
         query.change_method.as_deref(),
     )?;
-    store.search(&filter).map(Json)
+    state.store.search(&filter).map(Json)
 }
 
 pub async fn get(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<Service>, Error> {
-    store.get(id).map(Json)
+    state.store.get(id).map(Json)
 }
 
 pub async fn create(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     payload: Result<Json<NewService>, JsonRejection>,
 ) -> Result<impl IntoResponse, Error> {
     let fields = body(payload)?.validate().map_err(Error::Invalid)?;
-    Ok((StatusCode::CREATED, Json(store.create(&fields)?)))
+    Ok((StatusCode::CREATED, Json(state.store.create(&fields)?)))
 }
 
 pub async fn update(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<i64>,
     payload: Result<Json<Patch>, JsonRejection>,
 ) -> Result<Json<Service>, Error> {
-    store.update(id, body(payload)?).map(Json)
+    state.store.update(id, body(payload)?).map(Json)
 }
 
 pub async fn delete(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(query): Query<DeleteQuery>,
 ) -> Result<StatusCode, Error> {
-    store.delete(id).map(|()| StatusCode::NO_CONTENT)
+    state
+        .delete_service(id, query.trash_vault_items)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
 }
 
-/// The raw listing is parsed in memory and dropped; only names and origins reach the ledger.
+/// The raw listing is parsed in memory and dropped; only cipher IDs, names and origins reach the ledger.
 pub async fn import_bitwarden(
-    State(store): State<AppState>,
+    State(state): State<AppState>,
     text: String,
 ) -> Result<Json<ImportResult>, Error> {
     let candidates = bitwarden::parse(&text).map_err(Error::Invalid)?;
-    store.import(candidates).map(Json)
+    state.store.import(candidates).map(Json)
+}
+
+pub async fn vaultwarden_status(
+    State(state): State<AppState>,
+) -> Result<Json<VaultStatusResponse>, Error> {
+    let (item_count, last_synced_at) = state.store.vault_status()?;
+    let config = state.vaultwarden.config();
+    Ok(Json(VaultStatusResponse {
+        configured: config.is_configured(),
+        public_url: config.public_url.clone(),
+        item_count,
+        last_synced_at,
+    }))
+}
+
+pub async fn vaultwarden_sync(
+    State(state): State<AppState>,
+    payload: Result<Json<VaultSyncRequest>, JsonRejection>,
+) -> Result<Json<SyncSummary>, Error> {
+    let mut req = body(payload)?;
+    if req.master_password.is_empty() {
+        return Err(Error::Invalid(
+            "マスターパスワードを入力してください".into(),
+        ));
+    }
+    let password = std::mem::take(&mut req.master_password);
+    req.master_password.zeroize();
+    let items = state.vaultwarden.sync(password).await?;
+    state.store.sync_vault_items(items).map(Json)
+}
+
+pub async fn vaultwarden_items(
+    State(state): State<AppState>,
+    Query(query): Query<VaultItemsQuery>,
+) -> Result<Json<VaultItemsResponse>, Error> {
+    let items = state.store.list_vault_items(query.q.as_deref())?;
+    Ok(Json(VaultItemsResponse { items }))
+}
+
+pub async fn confirm_vault_link(
+    State(state): State<AppState>,
+    Path((id, cipher_id)): Path<(i64, String)>,
+) -> Result<Json<Service>, Error> {
+    state.store.confirm_vault_link(id, &cipher_id).map(Json)
+}
+
+pub async fn unlink_vault_link(
+    State(state): State<AppState>,
+    Path((id, cipher_id)): Path<(i64, String)>,
+) -> Result<Json<Service>, Error> {
+    state.store.unlink_vault_link(id, &cipher_id).map(Json)
 }
 
 pub async fn api_not_found() -> impl IntoResponse {

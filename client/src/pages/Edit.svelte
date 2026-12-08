@@ -3,21 +3,27 @@
   import Modal from "../lib/Modal.svelte";
   import {
     ApiError,
+    confirmVaultLink,
     deleteService,
     fetchService,
+    fetchVaultItems,
+    unlinkVaultLink,
     updateService,
     type Service,
     type ServiceFields,
+    type VaultItemSummary,
   } from "../lib/api";
   import { listHref } from "../lib/listReturn";
   import { navigate } from "../lib/router.svelte";
   import {
+    displayHost,
     isWebUrl,
     METHOD_LABELS,
     STATUS_LABELS,
     type AddressStatus,
     type ChangeMethod,
   } from "../lib/services";
+  import { onVaultSynced } from "../lib/vaultSync";
 
   let { id }: { id: string } = $props();
 
@@ -32,12 +38,42 @@
   let saving = $state(false);
   let failure = $state<{ message: string; existingId?: number } | undefined>();
   let confirmDelete = $state(false);
+  let trashVaultItems = $state(false);
+  let deleteError = $state<string | undefined>();
   let banner = $state<HTMLElement | undefined>();
+
+  // Vaultwarden link management state
+  let vaultBusy = $state(false);
+  let vaultError = $state<string | undefined>();
+  let pickerOpen = $state(false);
+  let vaultQuery = $state("");
+  let vaultItems = $state<VaultItemSummary[]>([]);
+  let loadingVaultItems = $state(false);
+
+  let confirmedLinks = $derived(
+    (service?.vault_links ?? []).filter((l) => l.status === "confirmed"),
+  );
+  let suggestedLinks = $derived(
+    (service?.vault_links ?? []).filter((l) => l.status === "suggested"),
+  );
+  let vaultStatusLabel = $derived(
+    confirmedLinks.length > 0
+      ? "紐付け済み"
+      : suggestedLinks.length > 0
+        ? "推論候補あり"
+        : "未紐付け",
+  );
+  let availableVaultItems = $derived(
+    vaultItems.filter(
+      (item) => !confirmedLinks.some((l) => l.cipher_id === item.cipher_id),
+    ),
+  );
 
   const statuses = Object.entries(STATUS_LABELS) as [AddressStatus, string][];
   const methods = Object.entries(METHOD_LABELS) as [ChangeMethod, string][];
 
   let controller: AbortController | undefined;
+  let itemsController: AbortController | undefined;
 
   function localTime(utc: string): string {
     return new Date(utc).toLocaleString("ja-JP", {
@@ -63,6 +99,7 @@
         note: loaded.note,
       };
       failure = undefined;
+      vaultError = undefined;
       pageState = "ready";
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
@@ -75,7 +112,12 @@
 
   $effect(() => {
     void load(id);
-    return () => controller?.abort();
+    const offSynced = onVaultSynced(() => void load(id));
+    return () => {
+      controller?.abort();
+      itemsController?.abort();
+      offSynced();
+    };
   });
 
   $effect(() => {
@@ -115,20 +157,92 @@
     }
   }
 
+  function openDeleteModal() {
+    trashVaultItems = false;
+    deleteError = undefined;
+    confirmDelete = true;
+  }
+
+  function closeDeleteModal() {
+    if (saving) {
+      return;
+    }
+    confirmDelete = false;
+    deleteError = undefined;
+  }
+
   async function remove() {
     if (!service) {
       return;
     }
     saving = true;
+    deleteError = undefined;
     try {
-      await deleteService(service.id);
+      await deleteService(service.id, {
+        trashVaultItems: confirmedLinks.length > 0 && trashVaultItems,
+      });
       confirmDelete = false;
       navigate(listHref());
     } catch (error) {
-      confirmDelete = false;
-      failure = explain(error);
+      deleteError = explain(error).message;
     } finally {
       saving = false;
+    }
+  }
+
+  async function loadVaultItems(q: string) {
+    itemsController?.abort();
+    itemsController = new AbortController();
+    loadingVaultItems = true;
+    vaultError = undefined;
+    try {
+      const res = await fetchVaultItems(q, itemsController.signal);
+      vaultItems = res.items;
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        return;
+      }
+      vaultError = explain(error).message;
+    } finally {
+      loadingVaultItems = false;
+    }
+  }
+
+  function onPickerToggle(event: Event) {
+    const details = event.currentTarget as HTMLDetailsElement;
+    pickerOpen = details.open;
+    if (pickerOpen) {
+      void loadVaultItems(vaultQuery);
+    }
+  }
+
+  async function confirmLink(cipherId: string) {
+    if (!service || vaultBusy) {
+      return;
+    }
+    vaultBusy = true;
+    vaultError = undefined;
+    try {
+      service = await confirmVaultLink(service.id, cipherId);
+    } catch (error) {
+      vaultError = explain(error).message;
+    } finally {
+      vaultBusy = false;
+    }
+  }
+
+  async function unlink(cipherId: string) {
+    if (!service || vaultBusy) {
+      return;
+    }
+    vaultBusy = true;
+    vaultError = undefined;
+    try {
+      service = await unlinkVaultLink(service.id, cipherId);
+    } catch (error) {
+      vaultError = explain(error).message;
+    } finally {
+      vaultBusy = false;
     }
   }
 </script>
@@ -288,26 +402,196 @@
           service.updated_at,
         )}
       </p>
-
-      <div class="danger-zone">
-        <button
-          class="btn btn-quiet-danger"
-          type="button"
-          disabled={saving}
-          onclick={() => (confirmDelete = true)}
-        >
-          <Icon name="trash" />削除
-        </button>
-      </div>
     </form>
+
+    <section class="vault-section" aria-label="Vaultwarden 連携">
+      <div class="vault-head">
+        <h2>Vaultwarden 連携</h2>
+        <span
+          class="vault-badge"
+          data-vault-status={confirmedLinks.length > 0
+            ? "confirmed"
+            : suggestedLinks.length > 0
+              ? "suggested"
+              : "unlinked"}
+        >
+          {vaultStatusLabel}
+        </span>
+      </div>
+
+      {#if vaultError}
+        <div class="error-banner" role="alert">{vaultError}</div>
+      {/if}
+
+      {#if confirmedLinks.length > 0}
+        <ul class="vault-list">
+          {#each confirmedLinks as link (link.cipher_id)}
+            <li class="vault-row">
+              <div class="vault-row-info">
+                <a
+                  class="vault-item-link"
+                  href={link.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {link.name}<Icon name="external-link" />
+                </a>
+                {#if link.uris.length > 0}
+                  <span class="vault-host">{displayHost(link.uris[0])}</span>
+                {/if}
+              </div>
+              <div class="vault-row-actions">
+                <button
+                  class="btn btn-sm"
+                  type="button"
+                  disabled={vaultBusy}
+                  onclick={() => void unlink(link.cipher_id)}
+                >
+                  解除
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if suggestedLinks.length > 0}
+        <p class="vault-sublabel">推論候補</p>
+        <ul class="vault-list">
+          {#each suggestedLinks as link (link.cipher_id)}
+            <li class="vault-row">
+              <div class="vault-row-info">
+                <a
+                  class="vault-item-link"
+                  href={link.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {link.name}<Icon name="external-link" />
+                </a>
+                {#if link.uris.length > 0}
+                  <span class="vault-host">{displayHost(link.uris[0])}</span>
+                {/if}
+              </div>
+              <div class="vault-row-actions">
+                <button
+                  class="btn btn-sm"
+                  type="button"
+                  disabled={vaultBusy}
+                  onclick={() => void confirmLink(link.cipher_id)}
+                >
+                  確定
+                </button>
+                <button
+                  class="btn btn-sm"
+                  type="button"
+                  disabled={vaultBusy}
+                  onclick={() => void unlink(link.cipher_id)}
+                >
+                  除外
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if confirmedLinks.length === 0 && suggestedLinks.length === 0}
+        <p class="vault-empty">
+          紐付いている Vaultwarden レコードはありません。
+        </p>
+      {/if}
+
+      <details class="vault-picker" ontoggle={onPickerToggle}>
+        <summary>別の Vaultwarden レコードを手動で紐付ける</summary>
+        <div class="vault-picker-body">
+          <div class="field">
+            <label for="vault-item-search">Vaultwarden レコードを検索</label>
+            <input
+              id="vault-item-search"
+              type="search"
+              bind:value={vaultQuery}
+              oninput={() => void loadVaultItems(vaultQuery)}
+            />
+          </div>
+          {#if loadingVaultItems}
+            <p class="vault-empty">
+              <span class="spinner" aria-hidden="true"></span>読み込み中…
+            </p>
+          {:else if availableVaultItems.length === 0}
+            <p class="vault-empty">
+              該当するキャッシュ済みレコードがありません。メニューの「Vaultwarden
+              同期」から同期してください。
+            </p>
+          {:else}
+            <ul class="vault-list">
+              {#each availableVaultItems as item (item.cipher_id)}
+                <li class="vault-row">
+                  <div class="vault-row-info">
+                    <span class="vault-item-name">{item.name}</span>
+                    {#if item.uris.length > 0}
+                      <span class="vault-host">{displayHost(item.uris[0])}</span
+                      >
+                    {/if}
+                  </div>
+                  <div class="vault-row-actions">
+                    <button
+                      class="btn btn-sm"
+                      type="button"
+                      disabled={vaultBusy}
+                      onclick={() => void confirmLink(item.cipher_id)}
+                    >
+                      紐付ける
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </details>
+    </section>
+
+    <div class="danger-zone">
+      <button
+        class="btn btn-quiet-danger"
+        type="button"
+        disabled={saving}
+        onclick={openDeleteModal}
+      >
+        <Icon name="trash" />削除
+      </button>
+    </div>
   {/if}
 </div>
 
 {#if confirmDelete && service}
-  <Modal title="サービスの削除" onclose={() => (confirmDelete = false)}>
+  <Modal title="サービスの削除" onclose={closeDeleteModal}>
+    {#if deleteError}
+      <div class="error-banner" role="alert">{deleteError}</div>
+    {/if}
     <p class="confirm-text">
       「{service.name}」を台帳から削除します。元に戻せません。
     </p>
+    {#if confirmedLinks.length > 0}
+      <div class="vault-trash-box">
+        <label class="vault-trash-check">
+          <input
+            type="checkbox"
+            bind:checked={trashVaultItems}
+            disabled={saving}
+          />
+          <span>
+            Vaultwarden のレコードもゴミ箱へ移動する（30 日間復元可）
+          </span>
+        </label>
+        <ul class="vault-trash-list">
+          {#each confirmedLinks as link (link.cipher_id)}
+            <li>{link.name}</li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
     <div class="actions">
       <button
         class="btn btn-danger"
@@ -321,7 +605,8 @@
         class="btn"
         type="button"
         data-autofocus
-        onclick={() => (confirmDelete = false)}
+        disabled={saving}
+        onclick={closeDeleteModal}
       >
         キャンセル
       </button>
@@ -356,7 +641,7 @@
     gap: var(--sp-4)
 
   .error-banner
-    margin: 0
+    margin: 0 0 var(--sp-3)
 
     a
       margin-left: var(--sp-2)
@@ -413,7 +698,7 @@
   .field
     min-width: 0
 
-  input[type="text"], input[type="url"], textarea
+  input[type="text"], input[type="url"], input[type="search"], textarea
     width: 100%
     min-width: 0
     padding: var(--sp-2)
@@ -461,7 +746,130 @@
     color: var(--c-muted)
     font-size: var(--fs-xs)
 
+  .vault-section
+    margin-top: var(--sp-5)
+    padding-top: var(--sp-4)
+    border-top: 1px solid var(--c-border)
+
+  .vault-head
+    display: flex
+    align-items: center
+    justify-content: space-between
+    gap: var(--sp-2)
+    margin-bottom: var(--sp-3)
+
+    h2
+      margin: 0
+      font-size: var(--fs-md)
+      font-weight: 600
+      line-height: 1.3
+
+  .vault-badge
+    flex-shrink: 0
+    padding: 2px var(--sp-2)
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-full)
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
+    line-height: 1.4
+
+    &[data-vault-status="suggested"]
+      border-color: var(--c-accent)
+      background: var(--c-accent-subtle)
+      color: var(--c-on-surface)
+
+  .vault-sublabel
+    margin: var(--sp-3) 0 var(--sp-2)
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
+
+  .vault-list
+    display: flex
+    flex-direction: column
+    gap: var(--sp-2)
+    margin: 0 0 var(--sp-3)
+    padding: 0
+    list-style: none
+
+  .vault-row
+    display: flex
+    flex-wrap: wrap
+    align-items: center
+    justify-content: space-between
+    gap: var(--sp-2)
+    padding: var(--sp-2) var(--sp-3)
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-md)
+    background: var(--c-surface-raised)
+
+  .vault-row-info
+    display: flex
+    flex: 1
+    flex-direction: column
+    min-width: 0
+    gap: 2px
+
+  .vault-item-link
+    display: inline-flex
+    align-items: center
+    gap: var(--sp-1)
+    min-width: 0
+    overflow-wrap: anywhere
+    color: var(--c-link)
+    font-size: var(--fs-sm)
+    font-weight: 500
+    text-decoration: none
+
+    &:hover
+      text-decoration: underline
+
+  .vault-item-name
+    overflow-wrap: anywhere
+    font-size: var(--fs-sm)
+    font-weight: 500
+
+  .vault-host
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
+    overflow-wrap: anywhere
+
+  .vault-row-actions
+    display: flex
+    flex-shrink: 0
+    gap: var(--sp-1)
+
+  .btn-sm
+    min-height: 36px
+    padding: 6px var(--sp-3)
+    font-size: var(--fs-sm)
+
+  .vault-empty
+    margin: 0 0 var(--sp-3)
+    color: var(--c-muted)
+    font-size: var(--fs-sm)
+
+  .vault-picker
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-md)
+    background: var(--c-surface-raised)
+    padding: var(--sp-2) var(--sp-3)
+
+    summary
+      cursor: pointer
+      font-size: var(--fs-sm)
+      font-weight: 500
+      min-height: 36px
+      display: flex
+      align-items: center
+
+  .vault-picker-body
+    margin-top: var(--sp-3)
+    display: flex
+    flex-direction: column
+    gap: var(--sp-3)
+
   .danger-zone
+    margin-top: var(--sp-5)
     padding-top: var(--sp-4)
     border-top: 1px solid var(--c-border)
 
@@ -471,6 +879,34 @@
       gap: var(--sp-1)
 
   .confirm-text
+    margin: 0 0 var(--sp-3)
+    overflow-wrap: anywhere
+
+  .vault-trash-box
     margin: 0 0 var(--sp-4)
+    padding: var(--sp-3)
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-sm)
+    background: var(--c-surface)
+
+  .vault-trash-check
+    display: flex
+    align-items: flex-start
+    gap: var(--sp-2)
+    margin: 0
+    color: var(--c-on-surface)
+    font-size: var(--fs-sm)
+    line-height: 1.5
+    cursor: pointer
+
+    input
+      margin-top: 3px
+      accent-color: var(--c-danger)
+
+  .vault-trash-list
+    margin: var(--sp-2) 0 0
+    padding-left: var(--sp-4)
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
     overflow-wrap: anywhere
 </style>

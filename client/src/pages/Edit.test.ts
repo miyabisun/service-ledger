@@ -23,6 +23,7 @@ const SERVICE: Service = {
   note: "memo",
   created_at: "2026-09-26T00:00:00Z",
   updated_at: "2026-09-26T01:00:00Z",
+  vault_links: [],
 };
 
 function json(payload: unknown, status = 200): Response {
@@ -156,5 +157,62 @@ describe("Edit", () => {
     expect(
       screen.getByRole("link", { name: "一覧へ戻る" }).getAttribute("href"),
     ).toBe("/");
+  });
+
+  it("confirms suggested links, unlinks, and trashes Vaultwarden items on linked delete", async () => {
+    const withSuggested: Service = {
+      ...SERVICE,
+      vault_links: [
+        {
+          cipher_id: "cid-1",
+          name: "Example Mobile Vault",
+          uris: ["https://www.example.com"],
+          status: "suggested",
+          source: "auto",
+          url: "https://vault.sis.jp/#/vault?itemId=cid-1",
+        },
+      ],
+    };
+    const withConfirmed: Service = {
+      ...SERVICE,
+      vault_links: [
+        {
+          ...withSuggested.vault_links[0],
+          status: "confirmed",
+          source: "manual",
+        },
+      ],
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(json(withSuggested))
+      .mockResolvedValueOnce(json(withConfirmed))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await open(fetchMock);
+
+    expect(screen.getByText("推論候補あり")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "確定" }));
+    await waitFor(() => expect(screen.getByText("紐付け済み")).toBeTruthy());
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/api/services/5/vault-links/cid-1",
+    );
+    expect(fetchMock.mock.calls[1][1]?.method).toBe("PUT");
+
+    await fireEvent.click(screen.getByRole("button", { name: "削除" }));
+    const dialog = screen.getByRole("dialog", { name: "サービスの削除" });
+    expect(dialog.textContent).toContain("Example Mobile Vault");
+    const checkbox = screen.getByRole("checkbox", {
+      name: /Vaultwarden のレコードもゴミ箱へ移動する/,
+    }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    await fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+
+    await fireEvent.click(screen.getByRole("button", { name: "削除する" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/"));
+    expect(fetchMock.mock.calls[2][0]).toBe(
+      "/api/services/5?trash_vault_items=true",
+    );
+    expect(fetchMock.mock.calls[2][1]?.method).toBe("DELETE");
   });
 });

@@ -11,6 +11,9 @@ pub enum Error {
     NotFound,
     /// Another record already names the same service.
     Duplicate(i64),
+    VaultwardenAuth(String),
+    VaultwardenError(String),
+    VaultwardenNotConfigured,
     Unavailable,
 }
 
@@ -35,7 +38,9 @@ impl Error {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Duplicate(_) => StatusCode::CONFLICT,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::VaultwardenAuth(_) => StatusCode::UNAUTHORIZED,
+            Self::VaultwardenError(_) => StatusCode::BAD_GATEWAY,
+            Self::VaultwardenNotConfigured | Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -49,6 +54,16 @@ impl Error {
                 "error": "同じ名前または同じ Web サイトのサービスが登録済みです",
                 "code": "duplicate",
                 "existing_id": id,
+            }),
+            Self::VaultwardenAuth(message) => {
+                json!({"error": message, "code": "vaultwarden_auth"})
+            }
+            Self::VaultwardenError(message) => {
+                json!({"error": message, "code": "vaultwarden_error"})
+            }
+            Self::VaultwardenNotConfigured => json!({
+                "error": "Vaultwarden API が設定されていません",
+                "code": "unavailable",
             }),
             Self::Unavailable => json!({
                 "error": "データベースを操作できませんでした。サーバーのログを確認してください",

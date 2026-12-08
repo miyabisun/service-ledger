@@ -39,6 +39,10 @@ All settings are optional and read at startup.
 | `PORT` | `3000` | TCP port from `1` to `65535`, listened on `0.0.0.0`. Invalid values fail startup. |
 | `DB_PATH` | `data/service-ledger.db` (image: `/app/data/service-ledger.db`) | SQLite database file. Its directory is created when missing. |
 | `LOG_LEVEL` | `info` | Exactly `off`, `error`, `warn`, `info`, `debug` or `trace`; anything else means `info`. |
+| `VAULTWARDEN_URL` | *(unset)* | Optional Vaultwarden API base URL (e.g. `http://vaultwarden:8000`) for on-demand sync and linked soft delete. |
+| `VAULTWARDEN_PUBLIC_URL` | `https://vault.sis.jp` | Browser URL base used to build Vaultwarden item links (`/#/vault?itemId=<cipher_id>`). |
+| `VAULTWARDEN_CLIENT_ID` | *(unset)* | Optional Vaultwarden Personal API Key client ID (`user.<uuid>`). |
+| `VAULTWARDEN_CLIENT_SECRET` | *(unset)* | Optional Vaultwarden Personal API Key client secret. |
 
 The server has no authentication of its own. Expose it only on a trusted network such as
 a home LAN or Tailscale, and control reachability with the published port or a proxy.
@@ -69,7 +73,12 @@ JSON in and out under `/api`. Errors are `{"error": "...", "code": "..."}` with 
 | `POST /api/services` | Register a service; returns `201` and the record. |
 | `GET /api/services/{id}` | Read one service. |
 | `PATCH /api/services/{id}` | Change the given fields only; `null` clears `website_url` or `address_change_url`. |
-| `DELETE /api/services/{id}` | Delete; returns `204`. |
+| `DELETE /api/services/{id}?trash_vault_items=true` | Delete; returns `204`. With `trash_vault_items=true`, moves confirmed linked Vaultwarden ciphers to trash (`PUT /api/ciphers/<id>/delete`) first. |
+| `PUT /api/services/{id}/vault-links/{cipher_id}` | Confirm a suggested Vaultwarden link or manually link a cached item. |
+| `DELETE /api/services/{id}/vault-links/{cipher_id}` | Unlink or dismiss a Vaultwarden item from a service. |
+| `GET /api/vaultwarden/status` | Read Vaultwarden configuration status, public URL, cached item count and last sync time. |
+| `POST /api/vaultwarden/sync` | Temporarily decrypt `GET /api/sync` with `{master_password}` in memory (PBKDF2/Argon2id + AES-256-CBC-HMAC) and cache only `cipher_id`, `name` and origin URIs. |
+| `GET /api/vaultwarden/items?q=` | Search cached non-secret Vaultwarden items for manual linking. |
 | `POST /api/import/bitwarden` | Import a vault listing (see below). |
 
 A service record:
@@ -113,7 +122,7 @@ A Streamable HTTP MCP server is served at `http://<host>:<port>/mcp` (for exampl
 | `service_get` | `id` |
 | `service_create` | The record fields above; `name` and `source` are required. |
 | `service_update` | `id` and `changes` (an object of fields to change). |
-| `service_delete` | `id` |
+| `service_delete` | `id`, optional `trash_vault_items` (boolean, default `false`) |
 
 For Claude Code, for example:
 

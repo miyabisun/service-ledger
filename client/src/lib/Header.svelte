@@ -1,9 +1,11 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import ThemeModal from "./ThemeModal.svelte";
+  import VaultSyncModal from "./VaultSyncModal.svelte";
 
   let menuOpen = $state(false);
   let themeOpen = $state(false);
+  let vaultSyncOpen = $state(false);
   let menuButton = $state<HTMLButtonElement | undefined>();
 
   function closeMenu() {
@@ -18,6 +20,16 @@
 
   function closeTheme() {
     themeOpen = false;
+    menuButton?.focus();
+  }
+
+  function openVaultSync() {
+    menuOpen = false;
+    vaultSyncOpen = true;
+  }
+
+  function closeVaultSync() {
+    vaultSyncOpen = false;
     menuButton?.focus();
   }
 
@@ -56,6 +68,9 @@
         <button class="menu-item" type="button" onclick={openTheme}>
           テーマ設定
         </button>
+        <button class="menu-item" type="button" onclick={openVaultSync}>
+          Vaultwarden 同期
+        </button>
       </nav>
     {/if}
   </div>
@@ -63,6 +78,10 @@
 
 {#if themeOpen}
   <ThemeModal onclose={closeTheme} />
+{/if}
+
+{#if vaultSyncOpen}
+  <VaultSyncModal onclose={closeVaultSync} />
 {/if}
 
 <style lang="sass">

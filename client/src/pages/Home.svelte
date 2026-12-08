@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from "../lib/Icon.svelte";
-  import { fetchServices, type ServiceList } from "../lib/api";
+  import { fetchServices, type Service, type ServiceList } from "../lib/api";
   import { rememberListSearch } from "../lib/listReturn";
   import {
     displayHost,
@@ -12,6 +12,7 @@
     toListSearch,
     type AddressStatus,
   } from "../lib/services";
+  import { onVaultSynced } from "../lib/vaultSync";
 
   type ListState = "loading" | "empty" | "error" | "success";
 
@@ -27,6 +28,19 @@
 
   let controller: AbortController | undefined;
   let loadedOnce = false;
+
+  function primaryVaultLink(service: Service) {
+    const links = service.vault_links ?? [];
+    if (links.length === 0) {
+      return undefined;
+    }
+    const confirmed = links.find((l) => l.status === "confirmed");
+    return {
+      link: confirmed ?? links[0],
+      status: confirmed ? ("confirmed" as const) : ("suggested" as const),
+      extra: links.length - 1,
+    };
+  }
 
   async function load() {
     controller?.abort();
@@ -75,9 +89,11 @@
 
   $effect(() => {
     document.addEventListener("visibilitychange", onVisibilityChange);
+    const offSynced = onVaultSynced(() => void load());
     return () => {
       controller?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      offSynced();
     };
   });
 </script>
@@ -126,28 +142,53 @@
     <ul class="cards">
       {#each result.services as service (service.id)}
         {@const host = displayHost(service.website_url)}
+        {@const vault = primaryVaultLink(service)}
         <li class="card">
-          <a class="card-main" href={`/services/${service.id}`}>
-            <span class="name">{service.name}</span>
-            <span class="meta">
-              <span class="badge" data-status={service.address_status}>
-                {STATUS_BADGES[service.address_status]}
+          <div class="card-row">
+            <a class="card-main" href={`/services/${service.id}`}>
+              <span class="name">{service.name}</span>
+              <span class="meta">
+                <span class="badge" data-status={service.address_status}>
+                  {STATUS_BADGES[service.address_status]}
+                </span>
+                <span class="detail">
+                  {METHOD_LABELS[service.change_method]}{host
+                    ? ` · ${host}`
+                    : ""}{vault ? "" : " · 未紐付け"}
+                </span>
               </span>
-              <span class="detail">
-                {METHOD_LABELS[service.change_method]}{host ? ` · ${host}` : ""}
-              </span>
-            </span>
-          </a>
-          {#if isWebUrl(service.address_change_url)}
-            <a
-              class="change-link"
-              href={service.address_change_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label={`${service.name} の住所変更ページ (新しいタブ)`}
-            >
-              住所変更<Icon name="external-link" />
             </a>
+            {#if isWebUrl(service.address_change_url)}
+              <a
+                class="change-link"
+                href={service.address_change_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`${service.name} の住所変更ページ (新しいタブ)`}
+              >
+                住所変更<Icon name="external-link" />
+              </a>
+            {/if}
+          </div>
+          {#if vault}
+            <div class="card-vault">
+              <span class="vault-badge" data-vault-status={vault.status}>
+                {vault.status === "confirmed" ? "紐付け済み" : "推論候補あり"}
+              </span>
+              <a
+                class="vault-link"
+                href={vault.link.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`${service.name} の Vaultwarden レコード (${vault.link.name}) を開く (新しいタブ)`}
+              >
+                <span class="vault-name">{vault.link.name}</span>
+                <Icon name="external-link" />
+              </a>
+              {#if vault.extra > 0}
+                <span class="vault-more">他 {vault.extra} 件</span>
+              {/if}
+            </div>
           {/if}
         </li>
       {/each}
@@ -237,11 +278,15 @@
 
   .card
     display: flex
-    align-items: stretch
+    flex-direction: column
     overflow: hidden
     border: 1px solid var(--c-border)
     border-radius: var(--radius-md)
     background: var(--c-surface-raised)
+
+  .card-row
+    display: flex
+    align-items: stretch
 
   .card-main
     display: flex
@@ -307,4 +352,49 @@
     &:hover
       background: var(--c-hover-1)
       text-decoration: underline
+
+  .card-vault
+    display: flex
+    align-items: center
+    gap: var(--sp-2)
+    min-width: 0
+    padding: 6px 10px
+    border-top: 1px solid var(--c-border)
+    background: var(--c-wash-raised)
+    font-size: var(--fs-xs)
+    line-height: 1.4
+
+  .vault-badge
+    flex-shrink: 0
+    padding: 1px var(--sp-2)
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-full)
+    color: var(--c-muted)
+
+    &[data-vault-status="suggested"]
+      border-color: var(--c-accent)
+      background: var(--c-accent-subtle)
+      color: var(--c-on-surface)
+
+  .vault-link
+    display: inline-flex
+    align-items: center
+    gap: var(--sp-1)
+    min-width: 0
+    color: var(--c-link)
+    text-decoration: none
+
+    &:hover
+      text-decoration: underline
+
+  .vault-name
+    min-width: 0
+    overflow: hidden
+    text-overflow: ellipsis
+    white-space: nowrap
+
+  .vault-more
+    flex-shrink: 0
+    color: var(--c-muted)
+    font-variant-numeric: tabular-nums
 </style>

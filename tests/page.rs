@@ -58,6 +58,10 @@ const TESTS: &[Test] = &[
         keyboard
     ),
     test!("theme choice overrides the OS and persists", theme),
+    test!(
+        "vaultwarden: list, detail, sync modal and linked delete modal fit in both themes",
+        vaultwarden_ui_and_modals
+    ),
 ];
 
 /// The page's background in each theme.
@@ -424,6 +428,235 @@ async fn theme(page: Arc<Page>, ledger: Arc<Ledger>) {
     .await;
     choose_theme(&page, "自動").await;
     background(&page, "the page follows the dark system", DARK).await;
+}
+
+/// Vaultwarden UI: list badges & links, detail Vaultwarden section, Sync modal, and Linked Delete
+/// modal fit without horizontal overflow at 1440px, 375px and 320px in both light and dark themes.
+async fn vaultwarden_ui_and_modals(page: Arc<Page>, _shared: Arc<Ledger>) {
+    let data = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let mut tries = 0..TRIES;
+    let (mut server, base) = loop {
+        assert!(tries.next().is_some(), "the vw page server did not start");
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_service-ledger"))
+            .env("PORT", port.to_string())
+            .env("DB_PATH", data.path().join("vw-ledger.db"))
+            .env("LOG_LEVEL", "off")
+            .env("VAULTWARDEN_URL", "http://127.0.0.1:9")
+            .env("VAULTWARDEN_PUBLIC_URL", "https://vault.sis.jp")
+            .env("VAULTWARDEN_CLIENT_ID", "user.test")
+            .env("VAULTWARDEN_CLIENT_SECRET", "secret.test")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        if answers(&http, &base, &mut child).await {
+            break (child, base);
+        }
+        let _ = child.wait();
+    };
+
+    // Register services & import Bitwarden JSON with cipher_ids so confirmed, suggested, and
+    // unlinked states all appear.
+    let create_svc = |body: Value| {
+        let http = http.clone();
+        let url = format!("{base}/api/services");
+        async move {
+            let resp = http.post(url).json(&body).send().await.unwrap();
+            assert_eq!(resp.status().as_u16(), 201, "create service");
+            resp.json::<Value>().await.unwrap()["id"].as_i64().unwrap()
+        }
+    };
+    let confirmed_id = create_svc(json!({
+        "name": "Example Mobile",
+        "website_url": "https://www.example.com/",
+        "address_change_url": "https://www.example.com/account/address",
+        "address_status": "old",
+        "change_method": "member_page",
+        "source": "fixture"
+    }))
+    .await;
+    let _unlinked_id = create_svc(json!({
+        "name": "Example Water",
+        "address_status": "changed",
+        "change_method": "bulk",
+        "source": "fixture"
+    }))
+    .await;
+
+    let import_resp = http
+        .post(format!("{base}/api/import/bitwarden"))
+        .body(
+            json!([
+                {
+                    "id": "11111111-2222-3333-4444-555555555555",
+                    "name": "Example Mobile Account",
+                    "uris": ["https://www.example.com/login"],
+                    "type": "Login"
+                },
+                {
+                    "id": "22222222-3333-4444-5555-666666666666",
+                    "name": "サンプル電力",
+                    "uris": [],
+                    "type": "Login"
+                }
+            ])
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status().as_u16(), 200, "bitwarden import");
+
+    // Rename the imported サンプル電力 service to 株式会社サンプル電力 so it becomes a
+    // corporate-suffix variant (suggested link) rather than an exact-name confirmed link.
+    let list_json: Value = http
+        .get(format!("{base}/api/services?q=サンプル電力"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let power_id = list_json["services"][0]["id"].as_i64().unwrap();
+    let patch_resp = http
+        .patch(format!("{base}/api/services/{power_id}"))
+        .json(&json!({"name": "株式会社サンプル電力"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status().as_u16(), 200, "rename power service");
+
+    let shot_dir = std::env::var_os("CAPTURE_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+
+    for theme in ["light", "dark"] {
+        for (width, height) in [(1440, 900), (375, 812), (320, 640)] {
+            let label = format!("{theme}-{width}x{height}");
+            page.look(theme, width, height).await;
+
+            // 1. List page
+            page.open(&format!("{base}/")).await;
+            page.until(
+                &format!("{label}: vault links rendered on list"),
+                "return document.querySelectorAll('.card').length === 3 \
+                 && document.querySelectorAll('.vault-link').length === 2;",
+                Value::Null,
+            )
+            .await;
+            let list_width = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(
+                list_width,
+                json!(width),
+                "{label}: list overflows horizontally ({list_width})"
+            );
+            if let Some(dir) = &shot_dir {
+                page.screenshot(&dir.join(format!("list-{label}.png")))
+                    .await;
+            }
+
+            // 2. Sync modal (opened from menu)
+            click(
+                &page,
+                "menu button",
+                "document.querySelector('button[aria-label=\"メニュー\"]')",
+                Value::Null,
+            )
+            .await;
+            click(
+                &page,
+                "Vaultwarden 同期",
+                "[...document.querySelectorAll('nav button')].find((b) => b.textContent.trim() === 'Vaultwarden 同期')",
+                Value::Null,
+            )
+            .await;
+            page.until(
+                &format!("{label}: sync modal open"),
+                "return !!document.querySelector('input#vault-master-password');",
+                Value::Null,
+            )
+            .await;
+            let sync_width = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(
+                sync_width,
+                json!(width),
+                "{label}: sync modal overflows horizontally ({sync_width})"
+            );
+            if let Some(dir) = &shot_dir {
+                page.screenshot(&dir.join(format!("sync-modal-{label}.png")))
+                    .await;
+            }
+            page.key("Escape").await;
+            page.until(
+                &format!("{label}: sync modal closed"),
+                "return !document.querySelector('[role=dialog]');",
+                Value::Null,
+            )
+            .await;
+
+            // 3. Detail page
+            page.open(&format!("{base}/services/{confirmed_id}")).await;
+            page.until(
+                &format!("{label}: detail vault section rendered"),
+                "return document.querySelector('.vault-section')?.textContent.includes('Example Mobile Account');",
+                Value::Null,
+            )
+            .await;
+            let detail_width = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(
+                detail_width,
+                json!(width),
+                "{label}: detail overflows horizontally ({detail_width})"
+            );
+            if let Some(dir) = &shot_dir {
+                page.js(
+                    "document.querySelector('.vault-section')?.scrollIntoView({block: 'center'});",
+                    Value::Null,
+                )
+                .await;
+                page.screenshot(&dir.join(format!("detail-{label}.png")))
+                    .await;
+            }
+
+            // 4. Linked delete confirmation modal
+            click(
+                &page,
+                "delete button",
+                "[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '削除')",
+                Value::Null,
+            )
+            .await;
+            page.until(
+                &format!("{label}: linked delete modal open"),
+                "const d = document.querySelector('[role=dialog]'); \
+                 return d && d.textContent.includes('Example Mobile Account') && !!d.querySelector('input[type=checkbox]');",
+                Value::Null,
+            )
+            .await;
+            let delete_width = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(
+                delete_width,
+                json!(width),
+                "{label}: delete modal overflows horizontally ({delete_width})"
+            );
+            if let Some(dir) = &shot_dir {
+                page.screenshot(&dir.join(format!("delete-modal-{label}.png")))
+                    .await;
+            }
+            page.key("Escape").await;
+        }
+    }
+
+    let _ = server.kill();
+    let _ = server.wait();
 }
 
 // ---- running them ----
