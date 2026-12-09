@@ -1813,6 +1813,7 @@ dependencies = [
  "base64",
  "cbc",
  "futures-util",
+ "getrandom 0.4.3",
  "hkdf",
  "hmac",
  "include_dir",

@@ -23,6 +23,7 @@ export interface VaultStatus {
   configured: boolean;
   public_url: string;
   item_count: number;
+  confirmed_link_count: number;
   last_synced_at: string | null;
 }
 
@@ -32,6 +33,58 @@ export interface VaultSyncResult {
   confirmed: number;
   suggested: number;
   synced_at: string;
+}
+
+export type VaultPushItemStatus = "update" | "unchanged" | "excluded";
+
+export interface VaultPushPreviewItem {
+  service_id: number;
+  service_name: string;
+  category: Category;
+  cipher_id: string;
+  current_name: string;
+  target_name: string;
+  name_changed: boolean;
+  current_folder: string | null;
+  target_folder: string | null;
+  target_folder_exists: boolean;
+  folder_changed: boolean;
+  status: VaultPushItemStatus;
+}
+
+export interface VaultPushPreviewResponse {
+  items: VaultPushPreviewItem[];
+  folders_to_create: string[];
+  folders_existing: string[];
+  to_update: number;
+  unchanged: number;
+  excluded: number;
+  missing_in_vault: number;
+}
+
+export interface VaultPushFailure {
+  service_id: number;
+  service_name: string;
+  cipher_id: string;
+  error: string;
+}
+
+export interface VaultPushApplyResponse {
+  updated: number;
+  skipped: number;
+  excluded: number;
+  missing_in_vault: number;
+  failed: number;
+  folders_created: string[];
+  folders_reused: string[];
+  failures: VaultPushFailure[];
+}
+
+export interface VaultPushRequest {
+  master_password: string;
+  update_name: boolean;
+  update_folder: boolean;
+  exclude_cipher_ids: string[];
 }
 
 export interface Service {
@@ -146,6 +199,26 @@ export function syncVaultwarden(
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ master_password: masterPassword }),
+  });
+}
+
+export function previewVaultPush(
+  payload: VaultPushRequest,
+): Promise<VaultPushPreviewResponse> {
+  return request("/api/vaultwarden/push/preview", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function applyVaultPush(
+  payload: VaultPushRequest,
+): Promise<VaultPushApplyResponse> {
+  return request("/api/vaultwarden/push", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
   });
 }
 

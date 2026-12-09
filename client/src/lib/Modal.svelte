@@ -5,9 +5,15 @@
 
   let {
     title,
+    wide = false,
     onclose,
     children,
-  }: { title: string; onclose: () => void; children: Snippet } = $props();
+  }: {
+    title: string;
+    wide?: boolean;
+    onclose: () => void;
+    children: Snippet;
+  } = $props();
 
   let dialog = $state<HTMLElement | undefined>();
 
@@ -26,7 +32,7 @@
       return;
     }
     const focusables = dialog.querySelectorAll<HTMLElement>(
-      "button, a[href], input, select, textarea",
+      "button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary",
     );
     if (focusables.length === 0) {
       return;
@@ -49,6 +55,7 @@
 ></button>
 <div
   class="modal"
+  class:wide
   role="dialog"
   aria-modal="true"
   aria-label={title}
@@ -93,6 +100,10 @@
     border-radius: var(--radius-lg)
     background: var(--c-surface-raised)
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25)
+
+    &.wide
+      width: min(640px, calc(100vw - 24px))
+      max-height: 85dvh
 
   .modal-head
     display: flex

@@ -10,14 +10,24 @@
 //! `cargo test --test page -- <words>` runs the tests whose titles hold any of the words;
 //! `--skip <words>` leaves those out.
 #![allow(clippy::unwrap_used)] // helpers outside #[test] fns
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::{get, post, put},
+};
 use serde_json::{Value, json};
+use service_ledger::vaultwarden::{
+    KdfConfig, SymmetricKey, derive_master_key, encrypt_type2, stretch_master_key,
+};
 use std::{
     future::Future,
     pin::Pin,
     process::{Child, Command, ExitCode, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use browser::{Browser, Page, TRIES, free_port};
@@ -65,6 +75,10 @@ const TESTS: &[Test] = &[
     test!(
         "vaultwarden: list, detail, sync modal and linked delete modal fit in both themes",
         vaultwarden_ui_and_modals
+    ),
+    test!(
+        "vaultwarden push: preview, exclusion, partial failure, empty and error states fit in both themes",
+        vaultwarden_push_modal_flow
     ),
 ];
 
@@ -921,6 +935,436 @@ async fn vaultwarden_ui_and_modals(page: Arc<Page>, _shared: Arc<Ledger>) {
             .await;
         }
     }
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+#[derive(Clone)]
+struct PageMockVw {
+    enc_user_key: String,
+    folders: Arc<Mutex<Vec<Value>>>,
+    ciphers: Arc<Mutex<Vec<Value>>>,
+    fail_cipher_id: String,
+}
+
+impl PageMockVw {
+    fn user_key() -> SymmetricKey {
+        SymmetricKey {
+            enc: [0x51; 32],
+            mac: Some([0x62; 32]),
+        }
+    }
+
+    fn enc(text: &str) -> String {
+        encrypt_type2(text.as_bytes(), &[0x0b; 16], &Self::user_key())
+    }
+
+    fn new() -> Self {
+        let kdf = KdfConfig::Pbkdf2Sha256 { iterations: 1000 };
+        let master = derive_master_key("page-pw", "page@example.com", kdf).unwrap();
+        let stretched = stretch_master_key(&master);
+        let uk = Self::user_key();
+        let mut raw = Vec::with_capacity(64);
+        raw.extend_from_slice(&uk.enc);
+        raw.extend_from_slice(&uk.mac.unwrap());
+        let enc_user_key = encrypt_type2(&raw, &[0x01; 16], &stretched);
+        Self {
+            enc_user_key,
+            folders: Arc::new(Mutex::new(vec![json!({
+                "id": "page-folder-bank",
+                "name": Self::enc("銀行")
+            })])),
+            ciphers: Arc::new(Mutex::new(vec![
+                json!({
+                    "id": "page-bank-1",
+                    "type": 1,
+                    "folderId": null,
+                    "organizationId": null,
+                    "name": Self::enc("alpha-bank.example"),
+                    "login": {"uris": [{"uri": Self::enc("https://alpha-bank.example/login")}]},
+                    "deletedDate": null
+                }),
+                json!({
+                    "id": "page-card-1",
+                    "type": 3,
+                    "folderId": null,
+                    "organizationId": null,
+                    "name": Self::enc("Old Example Card"),
+                    "card": {"number": Self::enc("4111")},
+                    "deletedDate": null
+                }),
+                json!({
+                    "id": "page-fail-1",
+                    "type": 1,
+                    "folderId": null,
+                    "organizationId": null,
+                    "name": Self::enc("unstable-sec.example"),
+                    "login": {"uris": [{"uri": Self::enc("https://unstable-sec.example")}]},
+                    "deletedDate": null
+                }),
+                json!({
+                    "id": "page-same-1",
+                    "type": 1,
+                    "folderId": "page-folder-bank",
+                    "organizationId": null,
+                    "name": Self::enc("整理済み銀行"),
+                    "login": {"uris": [{"uri": Self::enc("https://ready-bank.example")}]},
+                    "deletedDate": null
+                }),
+            ])),
+            fail_cipher_id: "page-fail-1".into(),
+        }
+    }
+
+    async fn start(self) -> String {
+        let router = Router::new()
+            .route(
+                "/identity/connect/token",
+                post(|State(s): State<Self>| async move {
+                    Json(json!({
+                        "access_token": "page-token",
+                        "Kdf": 0,
+                        "KdfIterations": 1000,
+                        "Key": s.enc_user_key,
+                    }))
+                }),
+            )
+            .route(
+                "/api/sync",
+                get(|State(s): State<Self>| async move {
+                    let folders = s.folders.lock().unwrap().clone();
+                    let ciphers = s.ciphers.lock().unwrap().clone();
+                    Json(json!({
+                        "profile": {
+                            "email": "page@example.com",
+                            "key": s.enc_user_key,
+                            "organizations": [],
+                        },
+                        "folders": folders,
+                        "ciphers": ciphers,
+                    }))
+                }),
+            )
+            .route(
+                "/api/folders",
+                post(|State(s): State<Self>, Json(body): Json<Value>| async move {
+                    let mut folders = s.folders.lock().unwrap();
+                    let id = format!("page-folder-new-{}", folders.len() + 1);
+                    let created = json!({"id": id, "name": body["name"]});
+                    folders.push(created.clone());
+                    (StatusCode::OK, Json(created))
+                }),
+            )
+            .route(
+                "/api/ciphers/{id}",
+                put(
+                    |State(s): State<Self>, Path(id): Path<String>, Json(body): Json<Value>| async move {
+                        if id == s.fail_cipher_id {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({"error": "forced"})),
+                            );
+                        }
+                        let mut ciphers = s.ciphers.lock().unwrap();
+                        if let Some(existing) = ciphers
+                            .iter_mut()
+                            .find(|c| c["id"].as_str() == Some(id.as_str()))
+                            && let (Some(eo), Some(bo)) = (existing.as_object_mut(), body.as_object())
+                        {
+                            for (k, v) in bo {
+                                eo.insert(k.clone(), v.clone());
+                            }
+                        }
+                        (StatusCode::OK, Json(body))
+                    },
+                ),
+            )
+            .with_state(self);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+}
+
+async fn start_push_page_server(data: &tempfile::TempDir, vw_url: &str) -> (Child, String) {
+    let http = reqwest::Client::new();
+    let mut tries = 0..TRIES;
+    let (server, base) = loop {
+        assert!(tries.next().is_some(), "push page server did not start");
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_service-ledger"))
+            .env("PORT", port.to_string())
+            .env("DB_PATH", data.path().join("push-ledger.db"))
+            .env("LOG_LEVEL", "off")
+            .env("VAULTWARDEN_URL", vw_url)
+            .env("VAULTWARDEN_PUBLIC_URL", "https://vault.sis.jp")
+            .env("VAULTWARDEN_CLIENT_ID", "user.page")
+            .env("VAULTWARDEN_CLIENT_SECRET", "secret.page")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        if answers(&http, &base, &mut child).await {
+            break (child, base);
+        }
+        let _ = child.wait();
+    };
+    (server, base)
+}
+
+async fn seed_push_services(base: &str) {
+    let http = reqwest::Client::new();
+    for body in [
+        json!({"name": "アルファ銀行", "website_url": "https://alpha-bank.example", "category": "bank", "source": "fixture"}),
+        json!({"name": "サンプルカード", "category": "credit_card", "source": "fixture"}),
+        json!({"name": "テスト証券", "website_url": "https://unstable-sec.example", "category": "securities", "source": "fixture"}),
+        json!({"name": "整理済み銀行", "website_url": "https://ready-bank.example", "category": "bank", "source": "fixture"}),
+    ] {
+        let resp = http
+            .post(format!("{base}/api/services"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201, "create service");
+    }
+    let sync = http
+        .post(format!("{base}/api/vaultwarden/sync"))
+        .json(&json!({"master_password": "page-pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status().as_u16(), 200, "initial vw sync");
+    let list: Value = http
+        .get(format!("{base}/api/services?q=サンプルカード"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let card_id = list["services"][0]["id"].as_i64().unwrap();
+    let confirm = http
+        .put(format!(
+            "{base}/api/services/{card_id}/vault-links/page-card-1"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirm.status().as_u16(), 200, "confirm card link");
+}
+
+async fn open_push_modal(page: &Page, base: &str) {
+    page.open(&format!("{base}/")).await;
+    click(
+        page,
+        "menu button",
+        "document.querySelector('button[aria-label=\"メニュー\"]')",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "Vaultwarden へ反映",
+        "[...document.querySelectorAll('nav button')].find((b) => b.textContent.trim() === 'Vaultwarden へ反映')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "push modal open",
+        "return !!document.querySelector('[role=dialog][aria-label=\"Vaultwarden へ反映\"]');",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn assert_modal_fits(page: &Page, width: u32, label: &str) {
+    let geom = page
+        .js(
+            "const m = document.querySelector('[role=dialog]'); \
+             return { doc: document.documentElement.scrollWidth, modalScroll: m?.scrollWidth ?? 0, modalClient: m?.clientWidth ?? 0 };",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(geom["doc"], json!(width), "{label}: doc overflows ({geom})");
+    assert!(
+        geom["modalScroll"].as_u64().unwrap() <= geom["modalClient"].as_u64().unwrap() + 1,
+        "{label}: modal overflows horizontally ({geom})"
+    );
+}
+
+async fn enter_push_password_and_preview(page: &Page, pw: &str) {
+    page.until(
+        "push password input ready",
+        "return !!document.querySelector('input#vault-push-password');",
+        Value::Null,
+    )
+    .await;
+    page.js(
+        "const el = document.querySelector('input#vault-push-password'); \
+         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; \
+         setter.call(el, arguments[0]); \
+         el.dispatchEvent(new Event('input', { bubbles: true }));",
+        json!(pw),
+    )
+    .await;
+    click(
+        page,
+        "preview button",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('プレビューを取得'))",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn check_push_preview_viewports(page: &Page, base: &str, shot_dir: Option<&std::path::Path>) {
+    for (theme, width, height) in [
+        ("light", 1440, 900),
+        ("dark", 1440, 900),
+        ("light", 360, 800),
+        ("dark", 360, 800),
+        ("light", 320, 640),
+    ] {
+        let label = format!("{theme}-{width}x{height}");
+        page.look(theme, width, height).await;
+        open_push_modal(page, base).await;
+        enter_push_password_and_preview(page, "page-pw").await;
+        page.until(
+            &format!("{label}: preview items rendered"),
+            "return document.querySelectorAll('.diff-item').length === 3 \
+             && document.querySelector('[role=dialog]')?.textContent.includes('3 件を反映する');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("preview-{label}")).await;
+        if let Some(dir) = shot_dir {
+            page.screenshot(&dir.join(format!("push-preview-{label}.png")))
+                .await;
+        }
+    }
+}
+
+async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&std::path::Path>) {
+    page.look("light", 1440, 900).await;
+    open_push_modal(page, base).await;
+    enter_push_password_and_preview(page, "page-pw").await;
+    page.until(
+        "preview ready for apply",
+        "return document.querySelectorAll('.diff-item').length === 3;",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "exclude card checkbox",
+        "[...document.querySelectorAll('.diff-item')].find((li) => li.textContent.includes('サンプルカード'))?.querySelector('input[type=checkbox]')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "apply button count updated to 2",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('2 件を反映する');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "apply button",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('2 件を反映する'))",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "partial failure result shown",
+        "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+         return text.includes('反映完了:') && text.includes('更新 1 件') && text.includes('テスト証券');",
+        Value::Null,
+    )
+    .await;
+    assert_modal_fits(page, 1440, "result-light-1440").await;
+    if let Some(dir) = shot_dir {
+        page.screenshot(&dir.join("push-result-light-1440x900.png"))
+            .await;
+    }
+
+    page.look("dark", 360, 800).await;
+    assert_modal_fits(page, 360, "result-dark-360").await;
+    if let Some(dir) = shot_dir {
+        page.screenshot(&dir.join("push-result-dark-360x800.png"))
+            .await;
+    }
+
+    page.key("Escape").await;
+    page.until(
+        "push modal closed and focus returned",
+        "return !document.querySelector('[role=dialog]') \
+         && document.activeElement?.getAttribute('aria-label') === 'メニュー';",
+        Value::Null,
+    )
+    .await;
+}
+
+/// Real-browser E2E for Vaultwarden push modal: unconfigured, empty (0 links), auth error,
+/// preview across light/dark & 320/360/1440px, exclusion toggle, and partial-failure apply result.
+async fn vaultwarden_push_modal_flow(page: Arc<Page>, shared: Arc<Ledger>) {
+    let shot_dir = std::env::var_os("CAPTURE_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+
+    // 1. Unconfigured state (shared ledger has no VAULTWARDEN_* env).
+    page.look("dark", 360, 800).await;
+    open_push_modal(&page, &shared.base).await;
+    page.until(
+        "unconfigured notice shown",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('設定されていません');",
+        Value::Null,
+    )
+    .await;
+    assert_modal_fits(&page, 360, "unconfigured-dark-360").await;
+    if let Some(dir) = &shot_dir {
+        page.screenshot(&dir.join("push-unconfigured-dark-360x800.png"))
+            .await;
+    }
+
+    // 2. Configured server with 0 confirmed links -> empty state.
+    let vw_url = PageMockVw::new().start().await;
+    let data = tempfile::tempdir().unwrap();
+    let (mut server, base) = start_push_page_server(&data, &vw_url).await;
+
+    page.look("light", 360, 800).await;
+    open_push_modal(&page, &base).await;
+    page.until(
+        "zero confirmed links notice shown",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('確定リンク済みの Vaultwarden アイテムがありません');",
+        Value::Null,
+    )
+    .await;
+    assert_modal_fits(&page, 360, "empty-light-360").await;
+    if let Some(dir) = &shot_dir {
+        page.screenshot(&dir.join("push-empty-light-360x800.png"))
+            .await;
+    }
+
+    // 3. Seed services + sync, test auth error state.
+    seed_push_services(&base).await;
+    open_push_modal(&page, &base).await;
+    enter_push_password_and_preview(&page, "wrong-pw").await;
+    page.until(
+        "auth error alert shown",
+        "return document.querySelector('[role=alert]')?.textContent.includes('マスターパスワード');",
+        Value::Null,
+    )
+    .await;
+    assert_modal_fits(&page, 360, "auth-error-light-360").await;
+    if let Some(dir) = &shot_dir {
+        page.screenshot(&dir.join("push-error-light-360x800.png"))
+            .await;
+    }
+
+    check_push_preview_viewports(&page, &base, shot_dir.as_deref()).await;
+    check_push_apply_and_escape(&page, &base, shot_dir.as_deref()).await;
 
     let _ = server.kill();
     let _ = server.wait();

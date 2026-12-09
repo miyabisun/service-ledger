@@ -76,8 +76,10 @@ JSON in and out under `/api`. Errors are `{"error": "...", "code": "..."}` with 
 | `DELETE /api/services/{id}?trash_vault_items=true` | Delete; returns `204`. With `trash_vault_items=true`, moves confirmed linked Vaultwarden ciphers to trash (`PUT /api/ciphers/<id>/delete`) first. |
 | `PUT /api/services/{id}/vault-links/{cipher_id}` | Confirm a suggested Vaultwarden link or manually link a cached item. |
 | `DELETE /api/services/{id}/vault-links/{cipher_id}` | Unlink or dismiss a Vaultwarden item from a service. |
-| `GET /api/vaultwarden/status` | Read Vaultwarden configuration status, public URL, cached item count and last sync time. |
+| `GET /api/vaultwarden/status` | Read Vaultwarden configuration status, public URL, cached item count, confirmed link count and last sync time. |
 | `POST /api/vaultwarden/sync` | Temporarily decrypt `GET /api/sync` with `{master_password}` in memory (PBKDF2/Argon2id + AES-256-CBC-HMAC) and cache only `cipher_id`, `name` and origin URIs. |
+| `POST /api/vaultwarden/push/preview` | Dry-run preview of Japanese service name and category folder updates for confirmed Vaultwarden links without modifying Vaultwarden. |
+| `POST /api/vaultwarden/push` | Create missing category folders and update only `folderId` and encrypted `name` on confirmed Vaultwarden ciphers while preserving all secret ciphertexts verbatim, then refresh local cached names. |
 | `GET /api/vaultwarden/items?q=` | Search cached non-secret Vaultwarden items for manual linking. |
 | `POST /api/import/bitwarden` | Import a vault listing (see below). |
 

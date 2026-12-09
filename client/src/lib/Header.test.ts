@@ -148,4 +148,37 @@ describe("Header menu and theme flow", () => {
     expect(input.value).toBe("");
     expect(fetchMock.mock.calls[1][0]).toBe("/api/vaultwarden/sync");
   });
+
+  it("Vaultwarden へ反映 opens the push modal and returns focus on Escape", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            configured: true,
+            public_url: "https://vault.sis.jp",
+            item_count: 1,
+            confirmed_link_count: 1,
+            last_synced_at: null,
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+    render(Header);
+    const hamburger = screen.getByRole("button", { name: "メニュー" });
+    await fireEvent.click(hamburger);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Vaultwarden へ反映" }),
+    );
+
+    expect(
+      screen.getByRole("dialog", { name: "Vaultwarden へ反映" }),
+    ).toBeTruthy();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: "Vaultwarden へ反映" }),
+    ).toBeNull();
+    expect(document.activeElement).toBe(hamburger);
+  });
 });

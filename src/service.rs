@@ -143,6 +143,24 @@ impl Category {
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.as_str() == value)
     }
+
+    /// Japanese display label and Vaultwarden folder name for this category.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bank => "銀行",
+            Self::Securities => "証券",
+            Self::CreditCard => "クレジットカード",
+            Self::Payment => "決済",
+            Self::Insurance => "保険",
+            Self::Utility => "光熱・通信",
+            Self::Government => "行政",
+            Self::Shopping => "ショッピング",
+            Self::Dev => "開発",
+            Self::Web => "Web",
+            Self::Other => "その他",
+        }
+    }
 }
 
 /// Editable fields of one service after validation.
@@ -762,5 +780,15 @@ mod tests {
         assert_eq!(AddressStatus::parse("Old"), None);
         assert_eq!(Category::parse("Bank"), None);
         assert_eq!(Category::parse("crypto"), None);
+
+        let mut labels = std::collections::HashSet::new();
+        for cat in Category::ALL {
+            assert!(!cat.label().is_empty(), "category label must not be empty");
+            assert!(
+                labels.insert(cat.label()),
+                "duplicate category label: {}",
+                cat.label()
+            );
+        }
     }
 }

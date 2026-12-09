@@ -1,11 +1,13 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import ThemeModal from "./ThemeModal.svelte";
+  import VaultPushModal from "./VaultPushModal.svelte";
   import VaultSyncModal from "./VaultSyncModal.svelte";
 
   let menuOpen = $state(false);
   let themeOpen = $state(false);
   let vaultSyncOpen = $state(false);
+  let vaultPushOpen = $state(false);
   let menuButton = $state<HTMLButtonElement | undefined>();
 
   function closeMenu() {
@@ -30,6 +32,16 @@
 
   function closeVaultSync() {
     vaultSyncOpen = false;
+    menuButton?.focus();
+  }
+
+  function openVaultPush() {
+    menuOpen = false;
+    vaultPushOpen = true;
+  }
+
+  function closeVaultPush() {
+    vaultPushOpen = false;
     menuButton?.focus();
   }
 
@@ -71,6 +83,9 @@
         <button class="menu-item" type="button" onclick={openVaultSync}>
           Vaultwarden 同期
         </button>
+        <button class="menu-item" type="button" onclick={openVaultPush}>
+          Vaultwarden へ反映
+        </button>
       </nav>
     {/if}
   </div>
@@ -82,6 +97,10 @@
 
 {#if vaultSyncOpen}
   <VaultSyncModal onclose={closeVaultSync} />
+{/if}
+
+{#if vaultPushOpen}
+  <VaultPushModal onclose={closeVaultPush} />
 {/if}
 
 <style lang="sass">

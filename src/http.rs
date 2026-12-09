@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     Json,
@@ -16,6 +16,7 @@ use crate::{
     service::{
         AddressStatus, Category, ChangeMethod, NewService, Patch, Service, VaultItemSummary,
     },
+    vaultwarden_push::{VaultPushApplyResponse, VaultPushOptions, VaultPushPreviewResponse},
 };
 
 pub type AppState = Arc<AppContext>;
@@ -45,11 +46,28 @@ pub struct VaultSyncRequest {
     master_password: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultPushRequest {
+    master_password: String,
+    #[serde(default = "default_true")]
+    update_name: bool,
+    #[serde(default = "default_true")]
+    update_folder: bool,
+    #[serde(default)]
+    exclude_cipher_ids: Vec<String>,
+}
+
 #[derive(Serialize)]
 pub struct VaultStatusResponse {
     pub configured: bool,
     pub public_url: String,
     pub item_count: usize,
+    pub confirmed_link_count: usize,
     pub last_synced_at: Option<String>,
 }
 
@@ -170,14 +188,75 @@ pub async fn import_bitwarden(
 pub async fn vaultwarden_status(
     State(state): State<AppState>,
 ) -> Result<Json<VaultStatusResponse>, Error> {
-    let (item_count, last_synced_at) = state.store.vault_status()?;
+    let cache = state.store.vault_status()?;
     let config = state.vaultwarden.config();
     Ok(Json(VaultStatusResponse {
         configured: config.is_configured(),
         public_url: config.public_url.clone(),
-        item_count,
-        last_synced_at,
+        item_count: cache.item_count,
+        confirmed_link_count: cache.confirmed_link_count,
+        last_synced_at: cache.last_synced_at,
     }))
+}
+
+fn parse_push_request(
+    payload: Result<Json<VaultPushRequest>, JsonRejection>,
+) -> Result<(String, VaultPushOptions), Error> {
+    let mut req = body(payload)?;
+    if req.master_password.is_empty() {
+        return Err(Error::Invalid(
+            "マスターパスワードを入力してください".into(),
+        ));
+    }
+    if !req.update_name && !req.update_folder {
+        req.master_password.zeroize();
+        return Err(Error::Invalid(
+            "名前またはフォルダの少なくとも一方を選択してください".into(),
+        ));
+    }
+    let password = std::mem::take(&mut req.master_password);
+    req.master_password.zeroize();
+    let exclude_cipher_ids: HashSet<String> = req
+        .exclude_cipher_ids
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let options = VaultPushOptions {
+        update_name: req.update_name,
+        update_folder: req.update_folder,
+        exclude_cipher_ids,
+    };
+    Ok((password, options))
+}
+
+pub async fn vaultwarden_push_preview(
+    State(state): State<AppState>,
+    payload: Result<Json<VaultPushRequest>, JsonRejection>,
+) -> Result<Json<VaultPushPreviewResponse>, Error> {
+    let (password, options) = parse_push_request(payload)?;
+    let targets = state.store.confirmed_push_targets()?;
+    state
+        .vaultwarden
+        .preview_push(password, targets, options)
+        .await
+        .map(Json)
+}
+
+pub async fn vaultwarden_push_apply(
+    State(state): State<AppState>,
+    payload: Result<Json<VaultPushRequest>, JsonRejection>,
+) -> Result<Json<VaultPushApplyResponse>, Error> {
+    let (password, options) = parse_push_request(payload)?;
+    let targets = state.store.confirmed_push_targets()?;
+    let (summary, renamed_items) = state
+        .vaultwarden
+        .apply_push(password, targets, options)
+        .await?;
+    if !renamed_items.is_empty() {
+        state.store.update_vault_item_names(&renamed_items)?;
+    }
+    Ok(Json(summary))
 }
 
 pub async fn vaultwarden_sync(

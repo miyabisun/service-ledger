@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use service_ledger::{
     Store, app, app_with_vaultwarden,
     vaultwarden::{
-        Config, KdfConfig, SymmetricKey, derive_master_key, encrypt_type2, stretch_master_key,
+        Config, KdfConfig, SymmetricKey, decrypt_cipher_string, derive_master_key, encrypt_type2,
+        stretch_master_key,
     },
 };
 use tokio::net::TcpListener;
@@ -27,8 +28,13 @@ struct MockVwState {
     password: String,
     expected_client_id: String,
     expected_client_secret: String,
+    folders: Arc<Mutex<Vec<Value>>>,
     sync_ciphers: Arc<Mutex<Vec<Value>>>,
     soft_deleted: Arc<Mutex<Vec<String>>>,
+    created_folders: Arc<Mutex<Vec<(String, String)>>>,
+    updated_ciphers: Arc<Mutex<Vec<(String, Value)>>>,
+    fail_folder_names: Arc<Mutex<Vec<String>>>,
+    fail_cipher_ids: Arc<Mutex<Vec<String>>>,
     delete_status: Arc<Mutex<StatusCode>>,
     token_status: Arc<Mutex<StatusCode>>,
 }
@@ -41,8 +47,13 @@ impl MockVwState {
             password: "correct-master-password".into(),
             expected_client_id: "user.11111111-2222-3333-4444-555555555555".into(),
             expected_client_secret: "secret-api-key".into(),
+            folders: Arc::new(Mutex::new(Vec::new())),
             sync_ciphers: Arc::new(Mutex::new(Vec::new())),
             soft_deleted: Arc::new(Mutex::new(Vec::new())),
+            created_folders: Arc::new(Mutex::new(Vec::new())),
+            updated_ciphers: Arc::new(Mutex::new(Vec::new())),
+            fail_folder_names: Arc::new(Mutex::new(Vec::new())),
+            fail_cipher_ids: Arc::new(Mutex::new(Vec::new())),
             delete_status: Arc::new(Mutex::new(StatusCode::OK)),
             token_status: Arc::new(Mutex::new(StatusCode::OK)),
         }
@@ -128,6 +139,7 @@ async fn mock_sync(
             Json(json!({"error": "unauthorized"})),
         );
     }
+    let folders = state.folders.lock().unwrap().clone();
     let ciphers = state.sync_ciphers.lock().unwrap().clone();
     (
         StatusCode::OK,
@@ -137,9 +149,84 @@ async fn mock_sync(
                 "key": state.encrypted_user_key(),
                 "organizations": [],
             },
+            "folders": folders,
             "ciphers": ciphers,
         })),
     )
+}
+
+async fn mock_create_folder(
+    State(state): State<MockVwState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some("Bearer mock-bearer-token")
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        );
+    }
+    let enc_name = body["name"].as_str().unwrap().to_owned();
+    let plain =
+        String::from_utf8(decrypt_cipher_string(&enc_name, &MockVwState::user_key()).unwrap())
+            .unwrap();
+    if state.fail_folder_names.lock().unwrap().contains(&plain) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "mock folder failure"})),
+        );
+    }
+    let mut folders = state.folders.lock().unwrap();
+    let id = format!("folder-created-{}", folders.len() + 1);
+    let created = json!({
+        "id": id,
+        "name": enc_name,
+        "revisionDate": "2026-12-09T02:00:00Z",
+        "object": "folder"
+    });
+    folders.push(created.clone());
+    state.created_folders.lock().unwrap().push((id, enc_name));
+    (StatusCode::OK, Json(created))
+}
+
+async fn mock_put_cipher(
+    State(state): State<MockVwState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if headers.get("authorization").and_then(|v| v.to_str().ok())
+        != Some("Bearer mock-bearer-token")
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        );
+    }
+    if state.fail_cipher_ids.lock().unwrap().contains(&id) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "mock cipher update failure"})),
+        );
+    }
+    state
+        .updated_ciphers
+        .lock()
+        .unwrap()
+        .push((id.clone(), body.clone()));
+    let mut ciphers = state.sync_ciphers.lock().unwrap();
+    if let Some(existing) = ciphers
+        .iter_mut()
+        .find(|c| c["id"].as_str() == Some(id.as_str()))
+        && let (Some(existing_obj), Some(body_obj)) = (existing.as_object_mut(), body.as_object())
+    {
+        for (k, v) in body_obj {
+            existing_obj.insert(k.clone(), v.clone());
+        }
+    }
+    (StatusCode::OK, Json(body))
 }
 
 async fn mock_soft_delete(
@@ -161,6 +248,8 @@ async fn start_mock_vw(state: MockVwState) -> String {
     let router = Router::new()
         .route("/identity/connect/token", post(mock_token))
         .route("/api/sync", get(mock_sync))
+        .route("/api/folders", post(mock_create_folder))
+        .route("/api/ciphers/{id}", put(mock_put_cipher))
         .route("/api/ciphers/{id}/delete", put(mock_soft_delete))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -779,4 +868,742 @@ fn schema_v2_migrates_cleanly_to_v3() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, 3);
+}
+
+fn dec(cipher_str: &str) -> String {
+    String::from_utf8(decrypt_cipher_string(cipher_str, &MockVwState::user_key()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn vaultwarden_push_preview_apply_idempotency_and_secret_preservation() {
+    let mock = MockVwState::new(KdfConfig::Pbkdf2Sha256 { iterations: 1000 });
+    *mock.folders.lock().unwrap() = vec![json!({
+        "id": "folder-existing-bank",
+        "name": enc("銀行")
+    })];
+
+    let orig_bank_login = json!({
+        "username": enc("bank-user@example.com"),
+        "password": enc("bank-super-secret-pass"),
+        "totp": enc("otpauth://totp/Bank?secret=BANKSECRET"),
+        "uris": [{"uri": enc("https://alpha-bank.example/login?token=secret123"), "match": null}]
+    });
+    let orig_bank_notes = enc("SECRET-BANK-NOTE");
+    let orig_bank_fields = json!([{"name": enc("支店番号"), "value": enc("001-9999"), "type": 1}]);
+    let orig_bank_history =
+        json!([{"password": enc("old-bank-pass"), "lastUsedDate": "2026-01-01T00:00:00Z"}]);
+
+    let orig_card_body = json!({
+        "cardholderName": enc("TARO YAMADA"),
+        "number": enc("4111-1111-1111-1111"),
+        "expMonth": enc("12"),
+        "expYear": enc("2030"),
+        "code": enc("999")
+    });
+    let orig_card_notes = enc("SECRET-CARD-NOTE");
+
+    *mock.sync_ciphers.lock().unwrap() = vec![
+        // 1. Confirmed bank login: needs folder reuse ("銀行") + Japanese rename.
+        json!({
+            "id": "push-bank-1",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": enc("example-bank.jp"),
+            "notes": orig_bank_notes,
+            "favorite": true,
+            "reprompt": 1,
+            "login": orig_bank_login,
+            "fields": orig_bank_fields,
+            "passwordHistory": orig_bank_history,
+            "revisionDate": "2026-12-09T01:00:00Z",
+            "data": {"name": enc("example-bank.jp"), "notes": orig_bank_notes},
+            "deletedDate": null
+        }),
+        // 2. Confirmed credit card #1: needs NEW folder ("クレジットカード") + rename.
+        json!({
+            "id": "push-card-1",
+            "type": 3,
+            "folderId": null,
+            "organizationId": null,
+            "name": enc("Old Card One"),
+            "notes": orig_card_notes,
+            "card": orig_card_body,
+            "revisionDate": "2026-12-09T01:01:00Z",
+            "deletedDate": null
+        }),
+        // 3. Confirmed credit card #2: shares the SAME newly created folder ("クレジットカード").
+        json!({
+            "id": "push-card-2",
+            "type": 3,
+            "folderId": null,
+            "organizationId": null,
+            "name": enc("Old Card Two"),
+            "card": {"number": enc("4222-2222")},
+            "deletedDate": null
+        }),
+        // 4. Confirmed bank login already up-to-date: must be skipped.
+        json!({
+            "id": "push-unchanged-1",
+            "type": 1,
+            "folderId": "folder-existing-bank",
+            "organizationId": null,
+            "name": enc("すでに整理済み銀行"),
+            "login": {"uris": [{"uri": enc("https://ready-bank.example")}]},
+            "deletedDate": null
+        }),
+        // 5. Confirmed securities login that will be excluded: folder "証券" must NOT be created.
+        json!({
+            "id": "push-excluded-1",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": enc("excluded-sec.example"),
+            "login": {"uris": [{"uri": enc("https://excluded-sec.example")}]},
+            "deletedDate": null
+        }),
+        // 6. Suggested-only item: must NOT be included in push.
+        json!({
+            "id": "push-suggested-1",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": enc("サンプル電力"),
+            "login": {"uris": []},
+            "deletedDate": null
+        }),
+    ];
+
+    let vw_url = start_mock_vw(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ledger.db");
+    let config = Config::new(
+        Some(vw_url),
+        Some("https://vault.example.test".into()),
+        Some(mock.expected_client_id.clone()),
+        Some(mock.expected_client_secret.clone()),
+    );
+    let store = Store::open_with_public_url(&db_path, &config.public_url).unwrap();
+    let router = app_with_vaultwarden(store, config);
+
+    let (s, svc_bank) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "サンプル銀行",
+            "website_url": "https://alpha-bank.example",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_bank}");
+    let (s, svc_card1) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "サンプルカード1",
+            "category": "credit_card",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_card1}");
+    let (s, svc_card2) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "サンプルカード2",
+            "category": "credit_card",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_card2}");
+    let (s, svc_ready) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "すでに整理済み銀行",
+            "website_url": "https://ready-bank.example",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_ready}");
+    let (s, svc_excl) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "除外する証券",
+            "website_url": "https://excluded-sec.example",
+            "category": "securities",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_excl}");
+    let (s, svc_sug) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "株式会社サンプル電力",
+            "category": "utility",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{svc_sug}");
+
+    // Pull sync first, then manually confirm the two Card ciphers.
+    let (s, _) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/sync",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "initial sync succeeds");
+
+    let card1_id = svc_card1["id"].as_i64().unwrap();
+    let card2_id = svc_card2["id"].as_i64().unwrap();
+    let bank_id = svc_bank["id"].as_i64().unwrap();
+    let (s, _) = send(
+        &router,
+        "PUT",
+        &format!("/api/services/{card1_id}/vault-links/push-card-1"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "confirm card1");
+    let (s, _) = send(
+        &router,
+        "PUT",
+        &format!("/api/services/{card2_id}/vault-links/push-card-2"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "confirm card2");
+
+    // Verify status reports 5 confirmed links (suggested link is not counted).
+    let (s, status) = send(&router, "GET", "/api/vaultwarden/status", None).await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    assert_eq!(status["confirmed_link_count"], 5, "5 confirmed links");
+
+    // 1. Dry-run preview with push-excluded-1 excluded.
+    let (s, preview) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true,
+            "exclude_cipher_ids": ["push-excluded-1"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{preview}");
+    assert_eq!(preview["to_update"], 3, "bank + 2 cards");
+    assert_eq!(preview["unchanged"], 1, "already up-to-date bank");
+    assert_eq!(preview["excluded"], 1, "excluded securities");
+    assert_eq!(preview["missing_in_vault"], 0, "none missing");
+    assert_eq!(
+        preview["folders_to_create"],
+        json!(["クレジットカード"]),
+        "only credit_card folder planned"
+    );
+    assert_eq!(
+        preview["folders_existing"],
+        json!(["銀行"]),
+        "existing bank folder reused"
+    );
+    assert!(
+        mock.created_folders.lock().unwrap().is_empty(),
+        "preview must not create folders"
+    );
+    assert!(
+        mock.updated_ciphers.lock().unwrap().is_empty(),
+        "preview must not update ciphers"
+    );
+
+    // 2. Folder-only preview check (update_name: false).
+    let (s, folder_only_preview) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": false,
+            "update_folder": true,
+            "exclude_cipher_ids": ["push-excluded-1"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{folder_only_preview}");
+    let bank_preview = folder_only_preview["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["cipher_id"] == "push-bank-1")
+        .unwrap();
+    assert_eq!(bank_preview["name_changed"], false, "name_changed false");
+    assert_eq!(bank_preview["folder_changed"], true, "folder_changed true");
+    assert_eq!(
+        bank_preview["target_name"], "example-bank.jp",
+        "target_name unchanged"
+    );
+
+    // 3. Reject when both update_name and update_folder are false.
+    let (s, invalid_res) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": false,
+            "update_folder": false
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{invalid_res}");
+
+    // 4. Apply execution!
+    let (s, applied) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true,
+            "exclude_cipher_ids": ["push-excluded-1"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{applied}");
+    assert_eq!(applied["updated"], 3, "3 ciphers updated");
+    assert_eq!(applied["skipped"], 1, "1 unchanged skipped");
+    assert_eq!(applied["excluded"], 1, "1 excluded");
+    assert_eq!(applied["failed"], 0, "0 failures");
+    assert_eq!(
+        applied["folders_created"],
+        json!(["クレジットカード"]),
+        "credit card folder created once"
+    );
+    assert_eq!(
+        applied["folders_reused"],
+        json!(["銀行"]),
+        "existing bank folder reused"
+    );
+
+    // Verify folder created ONCE and decrypts to "クレジットカード".
+    let created_folders = mock.created_folders.lock().unwrap().clone();
+    assert_eq!(created_folders.len(), 1, "folder created exactly once");
+    assert_eq!(
+        dec(&created_folders[0].1),
+        "クレジットカード",
+        "folder name encrypted with user_key"
+    );
+    let new_card_folder_id = created_folders[0].0.clone();
+
+    // Verify PUT payloads: exact secret ciphertext preservation & updated name/folderId.
+    let puts = mock.updated_ciphers.lock().unwrap().clone();
+    assert_eq!(puts.len(), 3, "exactly 3 PUT requests sent");
+
+    let (_, bank_put) = puts.iter().find(|(id, _)| id == "push-bank-1").unwrap();
+    assert_eq!(
+        bank_put["folderId"], "folder-existing-bank",
+        "reused existing bank folderId"
+    );
+    assert_eq!(
+        dec(bank_put["name"].as_str().unwrap()),
+        "サンプル銀行",
+        "bank name encrypted to Japanese service name"
+    );
+    assert_eq!(
+        bank_put["login"], orig_bank_login,
+        "login secret ciphertexts preserved verbatim"
+    );
+    assert_eq!(
+        bank_put["notes"], orig_bank_notes,
+        "notes ciphertext preserved verbatim"
+    );
+    assert_eq!(
+        bank_put["fields"], orig_bank_fields,
+        "custom fields ciphertexts preserved verbatim"
+    );
+    assert_eq!(
+        bank_put["passwordHistory"], orig_bank_history,
+        "passwordHistory ciphertexts preserved verbatim"
+    );
+    assert_eq!(bank_put["favorite"], true, "favorite preserved");
+    assert_eq!(bank_put["reprompt"], 1, "reprompt preserved");
+    assert_eq!(
+        bank_put["lastKnownRevisionDate"], "2026-12-09T01:00:00Z",
+        "revisionDate forwarded as lastKnownRevisionDate"
+    );
+    assert!(
+        bank_put.get("data").is_none(),
+        "legacy data object stripped from PUT"
+    );
+
+    let (_, card1_put) = puts.iter().find(|(id, _)| id == "push-card-1").unwrap();
+    assert_eq!(
+        card1_put["folderId"], new_card_folder_id,
+        "card1 assigned to newly created folder"
+    );
+    assert_eq!(dec(card1_put["name"].as_str().unwrap()), "サンプルカード1");
+    assert_eq!(
+        card1_put["card"], orig_card_body,
+        "card secret ciphertexts preserved verbatim"
+    );
+    assert_eq!(
+        card1_put["notes"], orig_card_notes,
+        "card notes preserved verbatim"
+    );
+
+    let (_, card2_put) = puts.iter().find(|(id, _)| id == "push-card-2").unwrap();
+    assert_eq!(
+        card2_put["folderId"], new_card_folder_id,
+        "card2 reuses newly created folder"
+    );
+    assert_eq!(dec(card2_put["name"].as_str().unwrap()), "サンプルカード2");
+
+    // Verify local vault_items cache was refreshed with updated Japanese names.
+    let (_, bank_after) = send(&router, "GET", &format!("/api/services/{bank_id}"), None).await;
+    assert_eq!(
+        bank_after["vault_links"][0]["name"], "サンプル銀行",
+        "local vault_items display name refreshed"
+    );
+    assert_eq!(
+        bank_after["vault_links"][0]["uris"],
+        json!(["https://alpha-bank.example"]),
+        "local cached URIs preserved"
+    );
+
+    // 5. Idempotency: re-running preview & apply with same exclusion makes ZERO write calls!
+    mock.created_folders.lock().unwrap().clear();
+    mock.updated_ciphers.lock().unwrap().clear();
+
+    let (s, preview2) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true,
+            "exclude_cipher_ids": ["push-excluded-1"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{preview2}");
+    assert_eq!(preview2["to_update"], 0, "idempotent preview has 0 updates");
+    assert_eq!(preview2["unchanged"], 4, "4 items now unchanged");
+
+    let (s, applied2) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true,
+            "exclude_cipher_ids": ["push-excluded-1"]
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{applied2}");
+    assert_eq!(applied2["updated"], 0, "idempotent apply updates 0");
+    assert_eq!(applied2["skipped"], 4, "4 items skipped");
+    assert!(
+        mock.created_folders.lock().unwrap().is_empty(),
+        "idempotent apply creates 0 folders"
+    );
+    assert!(
+        mock.updated_ciphers.lock().unwrap().is_empty(),
+        "idempotent apply sends 0 PUTs"
+    );
+
+    // Verify NO secrets exist in responses or SQLite DB!
+    let combined = format!("{preview}{applied}{bank_after}");
+    let db_lossy = String::from_utf8_lossy(&std::fs::read(&db_path).unwrap()).into_owned();
+    for secret in [
+        "correct-master-password",
+        "secret-api-key",
+        "mock-bearer-token",
+        "bank-super-secret-pass",
+        "bank-user@example.com",
+        "BANKSECRET",
+        "SECRET-BANK-NOTE",
+        "001-9999",
+        "old-bank-pass",
+        "4111-1111-1111-1111",
+        "SECRET-CARD-NOTE",
+        "secret123",
+    ] {
+        assert!(
+            !combined.contains(secret),
+            "secret leaked in JSON: {secret}"
+        );
+        assert!(!db_lossy.contains(secret), "secret leaked in DB: {secret}");
+    }
+}
+
+#[tokio::test]
+async fn vaultwarden_push_partial_failure_and_folder_creation_failure() {
+    let mock = MockVwState::new(KdfConfig::Pbkdf2Sha256 { iterations: 1000 });
+    *mock.sync_ciphers.lock().unwrap() = vec![
+        json!({
+            "id": "pf-ok",
+            "type": 1,
+            "folderId": null,
+            "name": enc("ok-bank.example"),
+            "login": {"uris": [{"uri": enc("https://ok-bank.example")}]},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "pf-cipher-fail",
+            "type": 1,
+            "folderId": null,
+            "name": enc("fail-bank.example"),
+            "login": {"uris": [{"uri": enc("https://fail-bank.example")}]},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "pf-folder-fail",
+            "type": 1,
+            "folderId": null,
+            "name": enc("fail-sec.example"),
+            "login": {"uris": [{"uri": enc("https://fail-sec.example")}]},
+            "deletedDate": null
+        }),
+    ];
+    *mock.fail_cipher_ids.lock().unwrap() = vec!["pf-cipher-fail".into()];
+    *mock.fail_folder_names.lock().unwrap() = vec!["証券".into()];
+
+    let vw_url = start_mock_vw(mock.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(
+        Some(vw_url),
+        None,
+        Some(mock.expected_client_id.clone()),
+        Some(mock.expected_client_secret.clone()),
+    );
+    let store =
+        Store::open_with_public_url(&dir.path().join("ledger.db"), &config.public_url).unwrap();
+    let router = app_with_vaultwarden(store, config);
+
+    let (_, svc_ok) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "成功銀行",
+            "website_url": "https://ok-bank.example",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let (_, svc_fail) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "失敗銀行",
+            "website_url": "https://fail-bank.example",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let _ = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "フォルダ失敗証券",
+            "website_url": "https://fail-sec.example",
+            "category": "securities",
+            "source": "fixture"
+        })),
+    )
+    .await;
+
+    let (s, _) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/sync",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "sync succeeds");
+
+    let (s, res) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{res}");
+    assert_eq!(res["updated"], 1, "1 cipher succeeded");
+    assert_eq!(res["failed"], 2, "1 cipher PUT failed + 1 folder failed");
+    assert_eq!(
+        res["folders_created"],
+        json!(["銀行"]),
+        "bank folder created"
+    );
+    let failures = res["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "two failure entries");
+    assert!(
+        failures.iter().any(|f| f["cipher_id"] == "pf-cipher-fail"),
+        "cipher failure reported"
+    );
+    assert!(
+        failures.iter().any(|f| f["cipher_id"] == "pf-folder-fail"),
+        "folder failure reported"
+    );
+    assert!(
+        !res.to_string().contains("correct-master-password")
+            && !res.to_string().contains("mock-bearer-token"),
+        "no secrets in partial failure response"
+    );
+
+    // Local cache updated ONLY for succeeded item, NOT for failed item.
+    let (_, ok_after) = send(
+        &router,
+        "GET",
+        &format!("/api/services/{}", svc_ok["id"].as_i64().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(ok_after["vault_links"][0]["name"], "成功銀行");
+    let (_, fail_after) = send(
+        &router,
+        "GET",
+        &format!("/api/services/{}", svc_fail["id"].as_i64().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        fail_after["vault_links"][0]["name"], "fail-bank.example",
+        "failed item keeps previous cached name"
+    );
+}
+
+#[tokio::test]
+async fn vaultwarden_push_unconfigured_auth_error_and_zero_targets() {
+    // 1. Unconfigured returns 503 on both preview and apply.
+    let dir = tempfile::tempdir().unwrap();
+    let unconfigured = app(Store::open(&dir.path().join("unconf.db")).unwrap());
+    for path in ["/api/vaultwarden/push/preview", "/api/vaultwarden/push"] {
+        let (s, err) = send(
+            &unconfigured,
+            "POST",
+            path,
+            Some(json!({"master_password": "any"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{path}: {err}");
+        assert_eq!(err["code"], "unavailable");
+    }
+
+    // 2. Configured with 0 confirmed targets returns 200 with empty summary.
+    let mock = MockVwState::new(KdfConfig::Pbkdf2Sha256 { iterations: 1000 });
+    *mock.sync_ciphers.lock().unwrap() = vec![json!({
+        "id": "auth-test-1",
+        "type": 1,
+        "folderId": null,
+        "name": enc("auth-bank.example"),
+        "login": {"uris": [{"uri": enc("https://auth-bank.example")}]},
+        "deletedDate": null
+    })];
+    let vw_url = start_mock_vw(mock.clone()).await;
+    let config = Config::new(
+        Some(vw_url),
+        None,
+        Some(mock.expected_client_id.clone()),
+        Some(mock.expected_client_secret.clone()),
+    );
+    let store =
+        Store::open_with_public_url(&dir.path().join("conf.db"), &config.public_url).unwrap();
+    let router = app_with_vaultwarden(store, config);
+
+    let (s, empty_preview) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{empty_preview}");
+    assert_eq!(empty_preview["items"], json!([]));
+    assert_eq!(empty_preview["to_update"], 0);
+
+    let (s, empty_apply) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{empty_apply}");
+    assert_eq!(empty_apply["updated"], 0);
+    assert_eq!(empty_apply["failed"], 0);
+
+    // 3. Create service + sync so there is 1 confirmed link, then test wrong master password -> 401.
+    let _ = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "認証テスト銀行",
+            "website_url": "https://auth-bank.example",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let (s, _) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/sync",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "sync succeeds");
+
+    for path in ["/api/vaultwarden/push/preview", "/api/vaultwarden/push"] {
+        let (s, err) = send(
+            &router,
+            "POST",
+            path,
+            Some(json!({"master_password": "wrong-password"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{path}: {err}");
+        assert_eq!(err["code"], "vaultwarden_auth");
+    }
+
+    // 4. Token endpoint 401 -> returns 401 vaultwarden_auth.
+    *mock.token_status.lock().unwrap() = StatusCode::UNAUTHORIZED;
+    let (s, err) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{err}");
+    assert_eq!(err["code"], "vaultwarden_auth");
 }

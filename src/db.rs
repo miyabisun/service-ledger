@@ -89,6 +89,22 @@ pub struct SyncSummary {
     pub synced_at: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct VaultCacheStatus {
+    pub item_count: usize,
+    pub confirmed_link_count: usize,
+    pub last_synced_at: Option<String>,
+}
+
+/// One confirmed service-to-Vaultwarden cipher link targeted for folder/name push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultPushTarget {
+    pub service_id: i64,
+    pub service_name: String,
+    pub category: Category,
+    pub cipher_id: String,
+}
+
 pub struct Store {
     // ponytail: one serialized connection; a pool only if measured contention warrants it.
     connection: Mutex<Connection>,
@@ -407,10 +423,15 @@ impl Store {
         })
     }
 
-    pub fn vault_status(&self) -> Result<(usize, Option<String>), Error> {
+    pub fn vault_status(&self) -> Result<VaultCacheStatus, Error> {
         let connection = self.lock();
         let count: i64 =
             connection.query_row("SELECT count(*) FROM vault_items", [], |r| r.get(0))?;
+        let confirmed_links: i64 = connection.query_row(
+            "SELECT count(DISTINCT cipher_id) FROM service_vault_links WHERE status = 'confirmed'",
+            [],
+            |r| r.get(0),
+        )?;
         let last_synced_at: Option<String> = connection
             .query_row(
                 "SELECT last_synced_at FROM vault_sync_state WHERE id = 1",
@@ -419,7 +440,70 @@ impl Store {
             )
             .optional()?
             .flatten();
-        Ok((usize::try_from(count).unwrap_or(0), last_synced_at))
+        Ok(VaultCacheStatus {
+            item_count: usize::try_from(count).unwrap_or(0),
+            confirmed_link_count: usize::try_from(confirmed_links).unwrap_or(0),
+            last_synced_at,
+        })
+    }
+
+    /// Return confirmed service-to-cipher links deduplicated by `cipher_id`
+    /// (preferring manual links, then lower `service_id`) and sorted by service name.
+    pub fn confirmed_push_targets(&self) -> Result<Vec<VaultPushTarget>, Error> {
+        let connection = self.lock();
+        let mut stmt = connection.prepare_cached(
+            "SELECT l.cipher_id, s.id, s.name, s.category
+             FROM service_vault_links l
+             JOIN services s ON s.id = l.service_id
+             WHERE l.status = 'confirmed'
+             ORDER BY l.cipher_id, CASE l.source WHEN 'manual' THEN 0 ELSE 1 END, s.id",
+        )?;
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let cipher_id: String = row.get(0)?;
+            if !seen.insert(cipher_id.clone()) {
+                continue;
+            }
+            let service_id: i64 = row.get(1)?;
+            let service_name: String = row.get(2)?;
+            let category_str: String = row.get(3)?;
+            let category = Category::parse(&category_str).unwrap_or_default();
+            targets.push(VaultPushTarget {
+                service_id,
+                service_name,
+                category,
+                cipher_id,
+            });
+        }
+        targets.sort_by(|a, b| {
+            a.service_name
+                .to_lowercase()
+                .cmp(&b.service_name.to_lowercase())
+                .then_with(|| a.service_id.cmp(&b.service_id))
+                .then_with(|| a.cipher_id.cmp(&b.cipher_id))
+        });
+        Ok(targets)
+    }
+
+    /// Update cached display names in `vault_items` after successfully renaming ciphers in Vaultwarden.
+    pub fn update_vault_item_names(&self, updates: &[(String, String)]) -> Result<(), Error> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.lock();
+        let tx = connection.transaction()?;
+        for (cipher_id, new_name) in updates {
+            tx.execute(
+                &format!(
+                    "UPDATE vault_items SET name = ?2, updated_at = {NOW} WHERE cipher_id = ?1"
+                ),
+                params![cipher_id, new_name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_vault_items(&self, query: Option<&str>) -> Result<Vec<VaultItemSummary>, Error> {

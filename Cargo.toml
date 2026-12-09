@@ -11,6 +11,7 @@ argon2 = "0.6.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 cbc = { version = "0.2.1", features = ["alloc"] }
+getrandom = "0.4.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 include_dir = "0.7.4"

@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod service;
 pub mod vault_match;
 pub mod vaultwarden;
+pub mod vaultwarden_push;
 
 use std::sync::Arc;
 
@@ -65,6 +66,11 @@ pub fn app_with_vaultwarden(store: Store, vw_config: vaultwarden::Config) -> Rou
         .route("/vaultwarden/status", get(http::vaultwarden_status))
         .route("/vaultwarden/sync", post(http::vaultwarden_sync))
         .route("/vaultwarden/items", get(http::vaultwarden_items))
+        .route(
+            "/vaultwarden/push/preview",
+            post(http::vaultwarden_push_preview),
+        )
+        .route("/vaultwarden/push", post(http::vaultwarden_push_apply))
         .fallback(http::api_not_found);
 
     Router::new()
