@@ -142,12 +142,22 @@ pub struct PreparedCipherUpdate {
     pub service_id: i64,
     pub service_name: String,
     pub cipher_id: String,
+    pub encrypted_for: String,
     pub raw_cipher: Map<String, Value>,
     pub name_changed: bool,
     pub encrypted_name: Option<String>,
     pub folder_changed: bool,
     pub target_folder_name: String,
     pub target_folder_existed: bool,
+}
+
+/// Failure kind returned while planning a Vaultwarden push in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanPushError {
+    /// Master password derivation or user key decryption failed.
+    Auth(String),
+    /// Non-auth metadata or encryption preparation error.
+    Invalid(String),
 }
 
 /// Complete push plan returned after all symmetric keys have been dropped and zeroized.
@@ -176,11 +186,13 @@ fn get_nonempty_str<'a>(obj: &'a Map<String, Value>, camel: &str, pascal: &str) 
 /// Encrypted secret fields (`login`, `card`, `notes`, `fields`, `identity`, `secureNote`,
 /// `sshKey`, `bankAccount`, `driversLicense`, `passport`, `passwordHistory`, `key`) are copied
 /// verbatim without decryption or modification. Only `folderId` and/or `name` are replaced when
-/// explicitly requested.
+/// explicitly requested. `encryptedFor` is populated from the cipher or the acting user's profile
+/// ID as required by Vaultwarden 1.37+ (`CipherData.encrypted_for`).
 pub fn build_cipher_update_payload(
     raw_cipher: &Map<String, Value>,
     folder_update: Option<Option<&str>>,
     name_update: Option<&str>,
+    encrypted_for: &str,
 ) -> Result<Value, String> {
     let cipher_type = get_field(raw_cipher, "type", "Type")
         .and_then(Value::as_i64)
@@ -191,8 +203,20 @@ pub fn build_cipher_update_payload(
         return Err("cannot update name on blob-encrypted cipher".to_owned());
     }
 
+    let trimmed_arg = encrypted_for.trim();
+    let resolved_encrypted_for = if trimmed_arg.is_empty() {
+        get_nonempty_str(raw_cipher, "encryptedFor", "EncryptedFor")
+            .ok_or_else(|| "missing encryptedFor user id".to_owned())?
+    } else {
+        trimmed_arg
+    };
+
     let mut out = Map::new();
     out.insert("type".to_owned(), Value::from(cipher_type));
+    out.insert(
+        "encryptedFor".to_owned(),
+        Value::String(resolved_encrypted_for.to_owned()),
+    );
 
     let folder_val = match folder_update {
         Some(Some(id)) => Value::String(id.to_owned()),
@@ -236,7 +260,6 @@ pub fn build_cipher_update_payload(
 
     for (camel, pascal) in [
         ("archivedDate", "ArchivedDate"),
-        ("encryptedFor", "EncryptedFor"),
         ("encryptedByKeyId", "EncryptedByKeyId"),
     ] {
         if let Some(value) = get_field(raw_cipher, camel, pascal)
@@ -339,6 +362,7 @@ struct PlanContext<'a> {
     org_keys: &'a HashMap<String, SymmetricKey>,
     folder_id_to_name: &'a HashMap<String, String>,
     folder_name_to_id: &'a HashMap<String, String>,
+    profile_user_id: Option<&'a str>,
     options: &'a VaultPushOptions,
     prepare_encrypted_writes: bool,
 }
@@ -413,6 +437,11 @@ impl PlanContext<'_> {
         };
 
         let update = if status == VaultPushItemStatus::Update && self.prepare_encrypted_writes {
+            let encrypted_for = self
+                .profile_user_id
+                .or_else(|| get_nonempty_str(raw, "encryptedFor", "EncryptedFor"))
+                .ok_or_else(|| "missing user id for encryptedFor".to_owned())?
+                .to_owned();
             let encrypted_name = if name_changed {
                 Some(encrypt_type2_random(
                     target.service_name.as_bytes(),
@@ -425,6 +454,7 @@ impl PlanContext<'_> {
                 service_id: target.service_id,
                 service_name: target.service_name.clone(),
                 cipher_id: target.cipher_id.clone(),
+                encrypted_for,
                 raw_cipher: raw.clone(),
                 name_changed,
                 encrypted_name,
@@ -486,17 +516,26 @@ pub fn plan_push(
     targets: &[VaultPushTarget],
     options: &VaultPushOptions,
     prepare_encrypted_writes: bool,
-) -> Result<PreparedPush, String> {
-    let user_key = unlock_user_key(&payload.profile, fallback_key, master_password, kdf)?;
+) -> Result<PreparedPush, PlanPushError> {
+    let user_key = unlock_user_key(&payload.profile, fallback_key, master_password, kdf)
+        .map_err(PlanPushError::Auth)?;
     let org_keys = decrypt_org_keys(&payload.profile, &user_key);
     let (folder_id_to_name, folder_name_to_id) = decrypt_folders(&payload.folders, &user_key);
     let cipher_map = index_live_ciphers(&payload.ciphers);
+
+    let profile_user_id = payload
+        .profile
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let ctx = PlanContext {
         user_key: &user_key,
         org_keys: &org_keys,
         folder_id_to_name: &folder_id_to_name,
         folder_name_to_id: &folder_name_to_id,
+        profile_user_id,
         options,
         prepare_encrypted_writes,
     };
@@ -515,7 +554,8 @@ pub fn plan_push(
             missing_in_vault += 1;
             continue;
         };
-        let Some((item, update)) = ctx.evaluate(target, raw)? else {
+        let Some((item, update)) = ctx.evaluate(target, raw).map_err(PlanPushError::Invalid)?
+        else {
             missing_in_vault += 1;
             continue;
         };
@@ -547,7 +587,8 @@ pub fn plan_push(
     let mut folders_to_create_encrypted = Vec::new();
     if prepare_encrypted_writes {
         for folder_name in &folders_to_create {
-            let enc = encrypt_type2_random(folder_name.as_bytes(), &user_key)?;
+            let enc = encrypt_type2_random(folder_name.as_bytes(), &user_key)
+                .map_err(PlanPushError::Invalid)?;
             folders_to_create_encrypted.push((folder_name.clone(), enc));
         }
     }
@@ -612,6 +653,7 @@ mod tests {
 
         let payload = RawSyncPayload {
             profile: SyncProfile {
+                id: Some("user-uuid-test".into()),
                 email: "u@example.com".into(),
                 key: Some(enc_user_key),
                 private_key: None,
@@ -717,9 +759,18 @@ mod tests {
             "object": "cipherDetails"
         });
         let raw = raw_val.as_object().expect("object");
-        let built = build_cipher_update_payload(raw, Some(Some("new-folder")), Some("2.new-name"))
-            .expect("payload built");
+        let built = build_cipher_update_payload(
+            raw,
+            Some(Some("new-folder")),
+            Some("2.new-name"),
+            "user-uuid-1",
+        )
+        .expect("payload built");
 
+        assert_eq!(
+            built["encryptedFor"], "user-uuid-1",
+            "encryptedFor populated"
+        );
         assert_eq!(built["folderId"], "new-folder", "folderId updated");
         assert_eq!(built["name"], "2.new-name", "name updated");
         assert_eq!(built["notes"], raw_val["notes"], "notes preserved verbatim");
@@ -804,6 +855,92 @@ mod tests {
         assert!(
             decrypt_cipher_string(card_enc_name, &user_key).is_err(),
             "per-cipher-key item must not be encrypted with user_key"
+        );
+        assert_eq!(card_upd.encrypted_for, "user-uuid-test");
+    }
+
+    #[test]
+    fn build_cipher_update_payload_prefers_acting_user_encrypted_for_and_handles_fallbacks() {
+        let org_cipher = json!({
+            "id": "cipher-org",
+            "organizationId": "org-1",
+            "type": 1,
+            "name": "2.old",
+            "encryptedFor": "previous-member-uuid"
+        });
+        let built = build_cipher_update_payload(
+            org_cipher.as_object().expect("obj"),
+            None,
+            None,
+            "acting-user-uuid",
+        )
+        .expect("acting user overrides stale encryptedFor");
+        assert_eq!(built["encryptedFor"], "acting-user-uuid");
+
+        let pascal_fallback = json!({
+            "Id": "cipher-2",
+            "Type": 1,
+            "Name": "2.old",
+            "EncryptedFor": "pascal-owner-uuid"
+        });
+        let built_fallback = build_cipher_update_payload(
+            pascal_fallback.as_object().expect("obj"),
+            None,
+            None,
+            "   ",
+        )
+        .expect("falls back to PascalCase EncryptedFor when acting user is blank");
+        assert_eq!(built_fallback["encryptedFor"], "pascal-owner-uuid");
+
+        let without = json!({
+            "id": "cipher-3",
+            "type": 1,
+            "name": "2.old"
+        });
+        let err = build_cipher_update_payload(without.as_object().expect("obj"), None, None, "   ")
+            .expect_err("empty encryptedFor must be rejected");
+        assert!(err.contains("encryptedFor"));
+
+        let (user_key, kdf, enc_user_key) = test_keys();
+        let pascal_payload: RawSyncPayload = serde_json::from_value(json!({
+            "Profile": {
+                "Id": "pascal-profile-uuid",
+                "Email": "u@example.com",
+                "Key": enc_user_key,
+                "Organizations": []
+            },
+            "Folders": [],
+            "Ciphers": [{
+                "Id": "c-pascal",
+                "Type": 1,
+                "Name": enc(&user_key, "old.example"),
+                "Login": {}
+            }]
+        }))
+        .expect("PascalCase payload deserializes");
+        let target = vec![VaultPushTarget {
+            service_id: 1,
+            service_name: "新サービス".into(),
+            category: Category::Web,
+            cipher_id: "c-pascal".into(),
+        }];
+        let opts = VaultPushOptions {
+            update_name: true,
+            update_folder: false,
+            exclude_cipher_ids: HashSet::new(),
+        };
+        let planned = plan_push(&pascal_payload, None, "pw", kdf, &target, &opts, true)
+            .expect("PascalCase Profile.Id populates encrypted_for");
+        assert_eq!(planned.updates[0].encrypted_for, "pascal-profile-uuid");
+
+        let mut no_id_payload = pascal_payload;
+        no_id_payload.profile.id = None;
+        let err = plan_push(&no_id_payload, None, "pw", kdf, &target, &opts, true)
+            .err()
+            .expect("missing profile id errors when preparing writes");
+        assert!(
+            matches!(err, PlanPushError::Invalid(_)),
+            "missing profile id must be PlanPushError::Invalid, not Auth: {err:?}"
         );
     }
 }

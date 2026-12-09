@@ -942,6 +942,7 @@ async fn vaultwarden_ui_and_modals(page: Arc<Page>, _shared: Arc<Ledger>) {
 
 #[derive(Clone)]
 struct PageMockVw {
+    user_id: String,
     enc_user_key: String,
     folders: Arc<Mutex<Vec<Value>>>,
     ciphers: Arc<Mutex<Vec<Value>>>,
@@ -969,50 +970,65 @@ impl PageMockVw {
         raw.extend_from_slice(&uk.enc);
         raw.extend_from_slice(&uk.mac.unwrap());
         let enc_user_key = encrypt_type2(&raw, &[0x01; 16], &stretched);
+        let mut ciphers = vec![
+            json!({
+                "id": "page-bank-1",
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": Self::enc("alpha-bank.example"),
+                "login": {"uris": [{"uri": Self::enc("https://alpha-bank.example/login")}]},
+                "deletedDate": null
+            }),
+            json!({
+                "id": "page-card-1",
+                "type": 3,
+                "folderId": null,
+                "organizationId": null,
+                "name": Self::enc("Old Example Card"),
+                "card": {"number": Self::enc("4111")},
+                "deletedDate": null
+            }),
+            json!({
+                "id": "page-fail-1",
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": Self::enc("unstable-sec.example"),
+                "login": {"uris": [{"uri": Self::enc("https://unstable-sec.example")}]},
+                "deletedDate": null
+            }),
+            json!({
+                "id": "page-same-1",
+                "type": 1,
+                "folderId": "page-folder-bank",
+                "organizationId": null,
+                "name": Self::enc("整理済み銀行"),
+                "login": {"uris": [{"uri": Self::enc("https://ready-bank.example")}]},
+                "deletedDate": null
+            }),
+        ];
+        // Add extra items so the preview diff list exceeds the modal viewport height
+        // and verifies the sticky apply footer remains immediately visible without scrolling.
+        for i in 1..=16 {
+            ciphers.push(json!({
+                "id": format!("page-extra-{i}"),
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": Self::enc(&format!("extra-{i}.example")),
+                "login": {"uris": [{"uri": Self::enc(&format!("https://extra-{i}.example/login"))}]},
+                "deletedDate": null
+            }));
+        }
         Self {
+            user_id: "page-user-uuid-1".into(),
             enc_user_key,
             folders: Arc::new(Mutex::new(vec![json!({
                 "id": "page-folder-bank",
                 "name": Self::enc("銀行")
             })])),
-            ciphers: Arc::new(Mutex::new(vec![
-                json!({
-                    "id": "page-bank-1",
-                    "type": 1,
-                    "folderId": null,
-                    "organizationId": null,
-                    "name": Self::enc("alpha-bank.example"),
-                    "login": {"uris": [{"uri": Self::enc("https://alpha-bank.example/login")}]},
-                    "deletedDate": null
-                }),
-                json!({
-                    "id": "page-card-1",
-                    "type": 3,
-                    "folderId": null,
-                    "organizationId": null,
-                    "name": Self::enc("Old Example Card"),
-                    "card": {"number": Self::enc("4111")},
-                    "deletedDate": null
-                }),
-                json!({
-                    "id": "page-fail-1",
-                    "type": 1,
-                    "folderId": null,
-                    "organizationId": null,
-                    "name": Self::enc("unstable-sec.example"),
-                    "login": {"uris": [{"uri": Self::enc("https://unstable-sec.example")}]},
-                    "deletedDate": null
-                }),
-                json!({
-                    "id": "page-same-1",
-                    "type": 1,
-                    "folderId": "page-folder-bank",
-                    "organizationId": null,
-                    "name": Self::enc("整理済み銀行"),
-                    "login": {"uris": [{"uri": Self::enc("https://ready-bank.example")}]},
-                    "deletedDate": null
-                }),
-            ])),
+            ciphers: Arc::new(Mutex::new(ciphers)),
             fail_cipher_id: "page-fail-1".into(),
         }
     }
@@ -1037,6 +1053,7 @@ impl PageMockVw {
                     let ciphers = s.ciphers.lock().unwrap().clone();
                     Json(json!({
                         "profile": {
+                            "id": s.user_id,
                             "email": "page@example.com",
                             "key": s.enc_user_key,
                             "organizations": [],
@@ -1060,6 +1077,14 @@ impl PageMockVw {
                 "/api/ciphers/{id}",
                 put(
                     |State(s): State<Self>, Path(id): Path<String>, Json(body): Json<Value>| async move {
+                        if body.get("encryptedFor").and_then(Value::as_str)
+                            != Some(s.user_id.as_str())
+                        {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(json!({"error": "missing encryptedFor"})),
+                            );
+                        }
                         if id == s.fail_cipher_id {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1118,12 +1143,21 @@ async fn start_push_page_server(data: &tempfile::TempDir, vw_url: &str) -> (Chil
 
 async fn seed_push_services(base: &str) {
     let http = reqwest::Client::new();
-    for body in [
+    let mut seeds = vec![
         json!({"name": "アルファ銀行", "website_url": "https://alpha-bank.example", "category": "bank", "source": "fixture"}),
         json!({"name": "サンプルカード", "category": "credit_card", "source": "fixture"}),
         json!({"name": "テスト証券", "website_url": "https://unstable-sec.example", "category": "securities", "source": "fixture"}),
         json!({"name": "整理済み銀行", "website_url": "https://ready-bank.example", "category": "bank", "source": "fixture"}),
-    ] {
+    ];
+    for i in 1..=16 {
+        seeds.push(json!({
+            "name": format!("サンプルサービス {i:02}"),
+            "website_url": format!("https://extra-{i}.example"),
+            "category": "web",
+            "source": "fixture"
+        }));
+    }
+    for body in seeds {
         let resp = http
             .post(format!("{base}/api/services"))
             .json(&body)
@@ -1235,12 +1269,49 @@ async fn check_push_preview_viewports(page: &Page, base: &str, shot_dir: Option<
         enter_push_password_and_preview(page, "page-pw").await;
         page.until(
             &format!("{label}: preview items rendered"),
-            "return document.querySelectorAll('.diff-item').length === 3 \
-             && document.querySelector('[role=dialog]')?.textContent.includes('3 件を反映する');",
+            "const d = document.querySelector('[role=dialog]'); \
+             return document.querySelectorAll('.diff-item').length === 19 \
+             && d?.textContent.includes('19 件を反映する') \
+             && d?.textContent.includes('これはプレビューです（未反映）');",
             Value::Null,
         )
         .await;
         assert_modal_fits(page, width, &format!("preview-{label}")).await;
+        // Sticky apply button must be visible inside the modal viewport on a single row without scrolling.
+        let btn_geom = page
+            .js(
+                "const m = document.querySelector('[role=dialog]'); \
+                 const apply = [...m.querySelectorAll('button')].find((el) => el.textContent.includes('19 件を反映する')); \
+                 const back = [...m.querySelectorAll('button')].find((el) => el.textContent.trim() === '条件に戻る'); \
+                 const mr = m.getBoundingClientRect(); \
+                 const ar = apply.getBoundingClientRect(); \
+                 const br = back.getBoundingClientRect(); \
+                 return { mTop: mr.top, mBottom: mr.bottom, aTop: ar.top, aBottom: ar.bottom, bTop: br.top, scrollTop: m.scrollTop, scrollHeight: m.scrollHeight, clientHeight: m.clientHeight };",
+                Value::Null,
+            )
+            .await;
+        let m_top = btn_geom["mTop"].as_f64().unwrap();
+        let m_bottom = btn_geom["mBottom"].as_f64().unwrap();
+        let a_top = btn_geom["aTop"].as_f64().unwrap();
+        let a_bottom = btn_geom["aBottom"].as_f64().unwrap();
+        let b_top = btn_geom["bTop"].as_f64().unwrap();
+        assert!(
+            btn_geom["scrollHeight"].as_u64().unwrap() > btn_geom["clientHeight"].as_u64().unwrap(),
+            "preview-{label}: modal list must actually overflow vertically to exercise sticky footer ({btn_geom})"
+        );
+        assert_eq!(
+            btn_geom["scrollTop"].as_u64().unwrap(),
+            0,
+            "preview-{label}: checked before scrolling ({btn_geom})"
+        );
+        assert!(
+            a_top >= m_top - 1.0 && a_bottom <= m_bottom + 1.0,
+            "preview-{label}: sticky apply button not visible inside modal viewport ({btn_geom})"
+        );
+        assert!(
+            (a_top - b_top).abs() <= 1.0,
+            "preview-{label}: sticky footer buttons must stay on a single row ({btn_geom})"
+        );
         if let Some(dir) = shot_dir {
             page.screenshot(&dir.join(format!("push-preview-{label}.png")))
                 .await;
@@ -1254,7 +1325,7 @@ async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&
     enter_push_password_and_preview(page, "page-pw").await;
     page.until(
         "preview ready for apply",
-        "return document.querySelectorAll('.diff-item').length === 3;",
+        "return document.querySelectorAll('.diff-item').length === 19;",
         Value::Null,
     )
     .await;
@@ -1266,22 +1337,22 @@ async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&
     )
     .await;
     page.until(
-        "apply button count updated to 2",
-        "return document.querySelector('[role=dialog]')?.textContent.includes('2 件を反映する');",
+        "apply button count updated to 18",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('18 件を反映する');",
         Value::Null,
     )
     .await;
     click(
         page,
         "apply button",
-        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('2 件を反映する'))",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.includes('18 件を反映する'))",
         Value::Null,
     )
     .await;
     page.until(
         "partial failure result shown",
         "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
-         return text.includes('反映完了:') && text.includes('更新 1 件') && text.includes('テスト証券');",
+         return text.includes('反映完了:') && text.includes('更新 17 件') && text.includes('テスト証券');",
         Value::Null,
     )
     .await;

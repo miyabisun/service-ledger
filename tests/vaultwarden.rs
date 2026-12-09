@@ -24,6 +24,7 @@ use tower::ServiceExt;
 #[derive(Clone)]
 struct MockVwState {
     kdf: KdfConfig,
+    user_id: String,
     email: String,
     password: String,
     expected_client_id: String,
@@ -43,6 +44,7 @@ impl MockVwState {
     fn new(kdf: KdfConfig) -> Self {
         Self {
             kdf,
+            user_id: "11111111-2222-3333-4444-555555555555".into(),
             email: "audit@example.com".into(),
             password: "correct-master-password".into(),
             expected_client_id: "user.11111111-2222-3333-4444-555555555555".into(),
@@ -145,6 +147,7 @@ async fn mock_sync(
         StatusCode::OK,
         Json(json!({
             "profile": {
+                "id": state.user_id,
                 "email": state.email,
                 "key": state.encrypted_user_key(),
                 "organizations": [],
@@ -203,6 +206,18 @@ async fn mock_put_cipher(
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "unauthorized"})),
+        );
+    }
+    // Match Vaultwarden 1.37.5 CipherData requirement: `encryptedFor` is mandatory.
+    let encrypted_for = body
+        .get("encryptedFor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if encrypted_for != Some(state.user_id.as_str()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "missing or invalid field `encryptedFor`"})),
         );
     }
     if state.fail_cipher_ids.lock().unwrap().contains(&id) {
@@ -1246,6 +1261,10 @@ async fn vaultwarden_push_preview_apply_idempotency_and_secret_preservation() {
     );
     assert_eq!(bank_put["favorite"], true, "favorite preserved");
     assert_eq!(bank_put["reprompt"], 1, "reprompt preserved");
+    assert_eq!(
+        bank_put["encryptedFor"], mock.user_id,
+        "encryptedFor populated from profile.id"
+    );
     assert_eq!(
         bank_put["lastKnownRevisionDate"], "2026-12-09T01:00:00Z",
         "revisionDate forwarded as lastKnownRevisionDate"

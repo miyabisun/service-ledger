@@ -104,6 +104,7 @@
     &.wide
       width: min(640px, calc(100vw - 24px))
       max-height: 85dvh
+      scroll-padding-bottom: 84px
 
   .modal-head
     display: flex

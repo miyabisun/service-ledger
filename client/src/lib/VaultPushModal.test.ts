@@ -199,6 +199,7 @@ describe("VaultPushModal", () => {
     expect(
       await screen.findByRole("button", { name: "2 件を反映する" }),
     ).toBeTruthy();
+    expect(screen.getByText(/これはプレビューです（未反映）/)).toBeTruthy();
     expect(screen.getByText("新規作成フォルダ")).toBeTruthy();
     expect(screen.getByText("変更なしのアイテム（1 件）")).toBeTruthy();
 

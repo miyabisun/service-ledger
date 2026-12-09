@@ -29,8 +29,8 @@ use crate::{
     db::VaultPushTarget,
     service::origin_of,
     vaultwarden_push::{
-        PreparedPush, RawSyncPayload, VaultPushApplyResponse, VaultPushFailure, VaultPushOptions,
-        VaultPushPreviewResponse, build_cipher_update_payload, plan_push,
+        PlanPushError, PreparedPush, RawSyncPayload, VaultPushApplyResponse, VaultPushFailure,
+        VaultPushOptions, VaultPushPreviewResponse, build_cipher_update_payload, plan_push,
     },
 };
 
@@ -423,6 +423,8 @@ pub struct SyncPayload {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncProfile {
+    #[serde(default, alias = "Id")]
+    pub id: Option<String>,
     #[serde(alias = "Email")]
     pub email: String,
     #[serde(default, alias = "Key")]
@@ -876,10 +878,16 @@ impl Client {
         })
         .await
         .map_err(|_| Error::VaultwardenError("復号処理が中断されました".to_owned()))?
-        .map_err(|_| {
-            Error::VaultwardenAuth(
+        .map_err(|err| match err {
+            PlanPushError::Auth(_) => Error::VaultwardenAuth(
                 "マスターパスワードが正しくないか、Vault の復号に失敗しました".to_owned(),
-            )
+            ),
+            PlanPushError::Invalid(reason) => {
+                tracing::error!(reason = %reason, "failed to prepare Vaultwarden push plan");
+                Error::VaultwardenError(
+                    "Vaultwarden の同期データから更新情報を構築できませんでした".to_owned(),
+                )
+            }
         })?;
         Ok((api_url, token, prepared))
     }
@@ -989,6 +997,7 @@ impl Client {
                 &item.raw_cipher,
                 folder_update,
                 item.encrypted_name.as_deref(),
+                &item.encrypted_for,
             ) else {
                 failures.push(VaultPushFailure {
                     service_id: item.service_id,
@@ -1245,6 +1254,7 @@ mod tests {
 
         SyncPayload {
             profile: SyncProfile {
+                id: Some("test-user-id".into()),
                 email: email.into(),
                 key: Some(enc_user_key),
                 private_key: private_key_enc,

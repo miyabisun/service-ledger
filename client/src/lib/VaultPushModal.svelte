@@ -305,6 +305,12 @@
           <span>{plan.foldersReused.join("、")}</span>
         </div>
       {/if}
+      {#if plan.changedItems.length > 0}
+        <p class="preview-note">
+          これはプレビューです（未反映）。下のボタンで Vaultwarden
+          へ反映します。
+        </p>
+      {/if}
     </div>
 
     {#if plan.changedItems.length === 0}
@@ -373,7 +379,7 @@
       </details>
     {/if}
 
-    <div class="actions">
+    <div class="actions actions-sticky">
       {#if plan.changedItems.length > 0}
         <button
           class="btn btn-primary"
@@ -397,14 +403,6 @@
           onclick={backToForm}
         >
           条件に戻る
-        </button>
-        <button
-          class="btn"
-          type="button"
-          disabled={busy === "apply"}
-          onclick={closeSafely}
-        >
-          閉じる
         </button>
       {:else}
         <button
@@ -630,6 +628,12 @@
       background: var(--c-accent-subtle)
       color: var(--c-on-surface)
 
+  .preview-note
+    margin: var(--sp-2) 0 0
+    color: var(--c-muted)
+    font-size: var(--fs-xs)
+    line-height: 1.5
+
   .diff-list
     list-style: none
     margin: 0 0 var(--sp-3)
@@ -785,4 +789,12 @@
       display: inline-flex
       align-items: center
       min-height: 44px
+
+  .actions-sticky
+    position: sticky
+    bottom: calc(-1 * var(--sp-4))
+    margin: var(--sp-3) calc(-1 * var(--sp-4)) calc(-1 * var(--sp-4))
+    padding: var(--sp-3) var(--sp-4)
+    border-top: 1px solid var(--c-border)
+    background: var(--c-surface-raised)
 </style>
