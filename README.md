@@ -69,7 +69,7 @@ JSON in and out under `/api`. Errors are `{"error": "...", "code": "..."}` with 
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/services?q=&address_status=&change_method=` | Search. `q` is a case-insensitive substring of name, URLs, source and note. Returns `{services, counts}`; `counts` has matches per address status for the same `q` and method. |
+| `GET /api/services?q=&address_status=&change_method=&category=` | Search. `q` is a case-insensitive substring of name, URLs, source and note. Returns `{services, counts, category_counts}`; `counts` has matches per address status and `category_counts` has matches per category for the other active filters. |
 | `POST /api/services` | Register a service; returns `201` and the record. |
 | `GET /api/services/{id}` | Read one service. |
 | `PATCH /api/services/{id}` | Change the given fields only; `null` clears `website_url` or `address_change_url`. |
@@ -89,6 +89,7 @@ A service record:
 | `website_url`, `address_change_url` | Optional absolute `http://` or `https://` URLs without credentials. |
 | `change_method` | `bulk` (one-stop service), `member_page`, `phone_or_paper` or `unknown` (default). |
 | `address_status` | `old`, `changed` or `unknown` (default). |
+| `category` | `bank`, `securities`, `credit_card`, `payment`, `insurance`, `utility`, `government`, `shopping`, `dev`, `web` or `other` (default). |
 | `source` | Required: where the service was found, e.g. `card statement 2026-04`. |
 | `note` | Optional multi-line text. |
 | `id`, `created_at`, `updated_at` | Set by the server (UTC, RFC 3339). |
@@ -118,7 +119,7 @@ A Streamable HTTP MCP server is served at `http://<host>:<port>/mcp` (for exampl
 
 | Tool | Arguments |
 | --- | --- |
-| `service_search` | `query`, `address_status`, `change_method` (all optional), `limit` 1–200 (default 50), `offset`. Returns `services`, `counts`, `total` and `next_offset`. |
+| `service_search` | `query`, `address_status`, `change_method`, `category` (all optional), `limit` 1–200 (default 50), `offset`. Returns `services`, `counts`, `category_counts`, `total` and `next_offset`. |
 | `service_get` | `id` |
 | `service_create` | The record fields above; `name` and `source` are required. |
 | `service_update` | `id` and `changes` (an object of fields to change). |

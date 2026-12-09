@@ -32,6 +32,9 @@ pub struct Search {
     /// `bulk` (一括手段) / `member_page` (会員ページ) / `phone_or_paper` (電話・書面) / `unknown`.
     #[serde(default)]
     pub change_method: Option<String>,
+    /// `bank` / `securities` / `credit_card` / `payment` / `insurance` / `utility` / `government` / `shopping` / `dev` / `web` / `other`.
+    #[serde(default)]
+    pub category: Option<String>,
     /// 1..200, default 50.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -93,7 +96,7 @@ impl Ledger {
     }
 
     #[tool(
-        description = "Search registered services (contracts and accounts) by substring and filters. Sorted by name. Returns services, counts per address_status for the query, total and next_offset (follow until null)."
+        description = "Search registered services (contracts and accounts) by substring and filters (address_status, change_method, category). Sorted by name. Returns services, counts per address_status, category_counts per category, total and next_offset (follow until null)."
     )]
     fn service_search(&self, Parameters(a): Parameters<Search>) -> CallToolResult {
         answer((|| {
@@ -105,6 +108,7 @@ impl Ledger {
                 a.query,
                 a.address_status.as_deref(),
                 a.change_method.as_deref(),
+                a.category.as_deref(),
             )?;
             let found = self.state.store.search(&filter)?;
             let total = found.services.len();
@@ -113,6 +117,7 @@ impl Ledger {
             Ok(json!({
                 "services": to_value(&found.services[offset..end]),
                 "counts": found.counts,
+                "category_counts": found.category_counts,
                 "total": total,
                 "next_offset": (end < total).then_some(end),
             }))

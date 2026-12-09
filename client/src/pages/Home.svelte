@@ -3,6 +3,8 @@
   import { fetchServices, type Service, type ServiceList } from "../lib/api";
   import { rememberListSearch } from "../lib/listReturn";
   import {
+    CATEGORY_FILTERS,
+    CATEGORY_LABELS,
     displayHost,
     isWebUrl,
     METHOD_LABELS,
@@ -11,6 +13,7 @@
     STATUS_FILTERS,
     toListSearch,
     type AddressStatus,
+    type Category,
   } from "../lib/services";
   import { onVaultSynced } from "../lib/vaultSync";
 
@@ -19,11 +22,17 @@
   const initial = parseListParams(window.location.search);
   let query = $state(initial.q);
   let status = $state<AddressStatus | "">(initial.status);
+  let category = $state<Category | "">(initial.category);
   let result = $state<ServiceList | undefined>();
   let listState = $state<ListState>("loading");
 
   let total = $derived(
     result ? Object.values(result.counts).reduce((a, b) => a + b, 0) : 0,
+  );
+  let categoryTotal = $derived(
+    result
+      ? Object.values(result.category_counts ?? {}).reduce((a, b) => a + b, 0)
+      : 0,
   );
 
   let controller: AbortController | undefined;
@@ -49,10 +58,14 @@
       listState = "loading";
     }
     try {
-      const next = await fetchServices({ q: query, status }, controller.signal);
+      const next = await fetchServices(
+        { q: query, status, category },
+        controller.signal,
+      );
       result = next;
       loadedOnce = true;
-      const unfiltered = query.trim() === "" && status === "";
+      const unfiltered =
+        query.trim() === "" && status === "" && category === "";
       listState =
         unfiltered && next.services.length === 0 ? "empty" : "success";
     } catch (error) {
@@ -70,9 +83,16 @@
     return value === "" ? total : result.counts[value];
   }
 
+  function categoryCountFor(value: Category | ""): number {
+    if (!result?.category_counts) {
+      return 0;
+    }
+    return value === "" ? categoryTotal : (result.category_counts[value] ?? 0);
+  }
+
   // Keep the URL in step with the filters so reloads and edits return here.
   $effect(() => {
-    const search = toListSearch({ q: query.trim(), status });
+    const search = toListSearch({ q: query.trim(), status, category });
     rememberListSearch(search);
     if (window.location.pathname === "/") {
       window.history.replaceState(window.history.state, "", `/${search}`);
@@ -99,10 +119,31 @@
 </script>
 
 <section class="content" data-state={listState}>
-  <label for="service-search">名前・URL・メモで検索</label>
-  <div class="search-field">
-    <span class="search-icon"><Icon name="search" /></span>
-    <input id="service-search" type="search" bind:value={query} />
+  <div class="toolbar">
+    <div class="search-group">
+      <label for="service-search">名前・URL・メモで検索</label>
+      <div class="search-field">
+        <span class="search-icon"><Icon name="search" /></span>
+        <input id="service-search" type="search" bind:value={query} />
+      </div>
+    </div>
+    <div class="category-group">
+      <label for="service-category">カテゴリ</label>
+      <select
+        id="service-category"
+        data-active={category !== "" ? "true" : undefined}
+        value={category}
+        onchange={(event) => {
+          category = event.currentTarget.value as Category | "";
+        }}
+      >
+        {#each CATEGORY_FILTERS as filter (filter.value)}
+          <option value={filter.value}>
+            {filter.label}{result ? ` (${categoryCountFor(filter.value)})` : ""}
+          </option>
+        {/each}
+      </select>
+    </div>
   </div>
   <div class="filters" role="group" aria-label="登録住所の状態で絞り込み">
     {#each STATUS_FILTERS as filter (filter.value)}
@@ -151,6 +192,9 @@
                 <span class="badge" data-status={service.address_status}>
                   {STATUS_BADGES[service.address_status]}
                 </span>
+                <span class="category-tag">
+                  {CATEGORY_LABELS[service.category]}
+                </span>
                 <span class="detail">
                   {METHOD_LABELS[service.change_method]}{host
                     ? ` · ${host}`
@@ -197,16 +241,35 @@
 </section>
 
 <style lang="sass">
+  .toolbar
+    display: grid
+    grid-template-columns: minmax(0, 1fr) 128px
+    gap: var(--sp-2)
+    margin-bottom: var(--sp-3)
+
+  @media (min-width: 360px)
+    .toolbar
+      grid-template-columns: minmax(0, 1fr) 148px
+
+  @media (min-width: 768px)
+    .toolbar
+      grid-template-columns: minmax(0, 1fr) 210px
+
+  .search-group, .category-group
+    min-width: 0
+
   label
     display: block
-    margin-bottom: var(--sp-2)
+    margin-bottom: var(--sp-1)
     color: var(--c-muted)
     font-size: var(--fs-xs)
     line-height: 1.4
+    white-space: nowrap
+    overflow: hidden
+    text-overflow: ellipsis
 
   .search-field
     position: relative
-    margin-bottom: var(--sp-3)
 
   .search-icon
     position: absolute
@@ -216,20 +279,36 @@
     color: var(--c-muted)
     pointer-events: none
 
-  input
+  input, select
     width: 100%
     min-width: 0
+    height: 44px
     padding: var(--sp-2)
-    padding-left: calc(var(--sp-2) * 2 + 1.2em)
     border: 1px solid var(--c-border)
     border-radius: var(--radius-sm)
     background: var(--c-surface)
     color: var(--c-on-surface)
+    font: inherit
     font-size: var(--fs-lg)
-    line-height: 1.6
+    line-height: 1.4
 
     &:focus
       border-color: var(--c-accent)
+
+  input
+    padding-left: calc(var(--sp-2) * 2 + 1.2em)
+
+  select
+    cursor: pointer
+    font-variant-numeric: tabular-nums
+
+    &[data-active="true"]
+      border-color: var(--c-accent)
+      background: var(--c-accent-subtle)
+
+    option
+      background: var(--c-surface-raised)
+      color: var(--c-on-surface)
 
   .filters
     display: flex
@@ -321,6 +400,16 @@
       border-color: var(--c-danger)
       background: var(--c-danger-subtle)
       color: var(--c-danger)
+
+  .category-tag
+    flex-shrink: 0
+    padding: 2px var(--sp-1)
+    border: 1px solid var(--c-border)
+    border-radius: var(--radius-sm)
+    background: var(--c-wash-raised)
+    color: var(--c-on-surface)
+    font-size: var(--fs-xs)
+    line-height: 1.4
 
   .meta
     display: flex

@@ -13,7 +13,9 @@ use zeroize::Zeroize;
 use crate::{
     AppContext, Error, bitwarden,
     db::{Filter, ImportResult, SearchResult, SyncSummary},
-    service::{AddressStatus, ChangeMethod, NewService, Patch, Service, VaultItemSummary},
+    service::{
+        AddressStatus, Category, ChangeMethod, NewService, Patch, Service, VaultItemSummary,
+    },
 };
 
 pub type AppState = Arc<AppContext>;
@@ -23,6 +25,7 @@ pub struct ListQuery {
     q: Option<String>,
     address_status: Option<String>,
     change_method: Option<String>,
+    category: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +63,7 @@ pub fn filter(
     query: Option<String>,
     address_status: Option<&str>,
     change_method: Option<&str>,
+    category: Option<&str>,
 ) -> Result<Filter, Error> {
     let status = match address_status.filter(|s| !s.is_empty()) {
         None => None,
@@ -76,10 +80,20 @@ pub fn filter(
             )
         })?),
     };
+    let category = match category.filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(Category::parse(s).ok_or_else(|| {
+            Error::Invalid(
+                "category は bank / securities / credit_card / payment / insurance / utility / government / shopping / dev / web / other のいずれかです"
+                    .into(),
+            )
+        })?),
+    };
     Ok(Filter {
         query,
         address_status: status,
         change_method: method,
+        category,
     })
 }
 
@@ -105,6 +119,7 @@ pub async fn list(
         query.q,
         query.address_status.as_deref(),
         query.change_method.as_deref(),
+        query.category.as_deref(),
     )?;
     state.store.search(&filter).map(Json)
 }

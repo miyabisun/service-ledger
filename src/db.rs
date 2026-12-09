@@ -12,18 +12,27 @@ use crate::{
     Error,
     bitwarden::{self, Candidate},
     service::{
-        AddressStatus, ChangeMethod, Fields, Patch, Service, VaultItemSummary, VaultLink,
+        AddressStatus, Category, ChangeMethod, Fields, Patch, Service, VaultItemSummary, VaultLink,
         VaultLinkSource, VaultLinkStatus, like_pattern, same_service,
     },
     vault_match::{MatchStrength, classify_match},
     vaultwarden::{DEFAULT_PUBLIC_URL, VaultItemInput},
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const COLUMNS: &str = "id, name, website_url, address_change_url, change_method, \
-    address_status, source, note, created_at, updated_at";
+    address_status, category, source, note, created_at, updated_at";
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')";
 pub const IMPORT_SOURCE: &str = "Bitwarden";
+
+const CATEGORY_CHECK: &str = "category IN ('bank', 'securities', 'credit_card', 'payment', \
+    'insurance', 'utility', 'government', 'shopping', 'dev', 'web', 'other')";
+const ADD_CATEGORY_DDL: &str = "
+    ALTER TABLE services ADD COLUMN category TEXT NOT NULL DEFAULT 'other'
+        CHECK (category IN ('bank', 'securities', 'credit_card', 'payment', \
+            'insurance', 'utility', 'government', 'shopping', 'dev', 'web', 'other'));
+    CREATE INDEX services_category ON services (category);
+";
 
 const VAULT_TABLES_DDL: &str = "
     CREATE TABLE vault_items (
@@ -52,13 +61,16 @@ pub struct Filter {
     pub query: Option<String>,
     pub address_status: Option<AddressStatus>,
     pub change_method: Option<ChangeMethod>,
+    pub category: Option<Category>,
 }
 
 #[derive(Serialize)]
 pub struct SearchResult {
     pub services: Vec<Service>,
-    /// Matches per address status for the same query and method, ignoring the status filter.
+    /// Matches per address status for the same query, method and category, ignoring the status filter.
     pub counts: BTreeMap<&'static str, i64>,
+    /// Matches per category for the same query, method and status, ignoring the category filter.
+    pub category_counts: BTreeMap<&'static str, i64>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -120,12 +132,15 @@ impl Store {
                         CHECK (change_method IN ('bulk', 'member_page', 'phone_or_paper', 'unknown')),
                     address_status TEXT NOT NULL
                         CHECK (address_status IN ('old', 'changed', 'unknown')),
+                    category TEXT NOT NULL DEFAULT 'other'
+                        CHECK ({CATEGORY_CHECK}),
                     source TEXT NOT NULL,
                     note TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX services_address_status ON services (address_status);
+                CREATE INDEX services_category ON services (category);
                 {VAULT_TABLES_DDL}
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
@@ -133,6 +148,13 @@ impl Store {
             1 => connection.execute_batch(&format!(
                 "BEGIN;
                 {VAULT_TABLES_DDL}
+                {ADD_CATEGORY_DDL}
+                PRAGMA user_version = {SCHEMA_VERSION};
+                COMMIT;"
+            ))?,
+            2 => connection.execute_batch(&format!(
+                "BEGIN;
+                {ADD_CATEGORY_DDL}
                 PRAGMA user_version = {SCHEMA_VERSION};
                 COMMIT;"
             ))?,
@@ -165,6 +187,7 @@ impl Store {
             .map(like_pattern);
         let method = filter.change_method.map(ChangeMethod::as_str);
         let status = filter.address_status.map(AddressStatus::as_str);
+        let category = filter.category.map(Category::as_str);
         let matches = "(?1 IS NULL OR name LIKE ?1 ESCAPE '\\' OR website_url LIKE ?1 ESCAPE '\\' \
             OR address_change_url LIKE ?1 ESCAPE '\\' OR source LIKE ?1 ESCAPE '\\' \
             OR note LIKE ?1 ESCAPE '\\') AND (?2 IS NULL OR change_method = ?2)";
@@ -172,9 +195,11 @@ impl Store {
         let mut services = connection
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM services WHERE {matches} \
-                 AND (?3 IS NULL OR address_status = ?3) ORDER BY name COLLATE NOCASE, id"
+                 AND (?3 IS NULL OR address_status = ?3) \
+                 AND (?4 IS NULL OR category = ?4) \
+                 ORDER BY name COLLATE NOCASE, id"
             ))?
-            .query_map(params![pattern, method, status], service)?
+            .query_map(params![pattern, method, status, category], service)?
             .collect::<Result<Vec<_>, _>>()?;
         attach_vault_links(&connection, &self.public_url, &mut services)?;
         let mut counts: BTreeMap<&'static str, i64> = [
@@ -186,14 +211,30 @@ impl Store {
         .map(|s| (s.as_str(), 0))
         .collect();
         let mut statement = connection.prepare_cached(&format!(
-            "SELECT address_status, count(*) FROM services WHERE {matches} GROUP BY address_status"
+            "SELECT address_status, count(*) FROM services WHERE {matches} \
+             AND (?3 IS NULL OR category = ?3) GROUP BY address_status"
         ))?;
-        let mut rows = statement.query(params![pattern, method])?;
+        let mut rows = statement.query(params![pattern, method, category])?;
         while let Some(row) = rows.next()? {
             let status = AddressStatus::parse(&row.get::<_, String>(0)?).unwrap_or_default();
             counts.insert(status.as_str(), row.get(1)?);
         }
-        Ok(SearchResult { services, counts })
+        let mut category_counts: BTreeMap<&'static str, i64> =
+            Category::ALL.into_iter().map(|c| (c.as_str(), 0)).collect();
+        let mut cat_statement = connection.prepare_cached(&format!(
+            "SELECT category, count(*) FROM services WHERE {matches} \
+             AND (?3 IS NULL OR address_status = ?3) GROUP BY category"
+        ))?;
+        let mut cat_rows = cat_statement.query(params![pattern, method, status])?;
+        while let Some(row) = cat_rows.next()? {
+            let cat = Category::parse(&row.get::<_, String>(0)?).unwrap_or_default();
+            category_counts.insert(cat.as_str(), row.get(1)?);
+        }
+        Ok(SearchResult {
+            services,
+            counts,
+            category_counts,
+        })
     }
 
     pub fn get(&self, id: i64) -> Result<Service, Error> {
@@ -224,7 +265,7 @@ impl Store {
         tx.execute(
             &format!(
                 "UPDATE services SET name = ?2, website_url = ?3, address_change_url = ?4, \
-                 change_method = ?5, address_status = ?6, source = ?7, note = ?8, updated_at = {NOW} \
+                 change_method = ?5, address_status = ?6, category = ?7, source = ?8, note = ?9, updated_at = {NOW} \
                  WHERE id = ?1"
             ),
             params![
@@ -234,6 +275,7 @@ impl Store {
                 fields.address_change_url,
                 fields.change_method.as_str(),
                 fields.address_status.as_str(),
+                fields.category.as_str(),
                 fields.source,
                 fields.note,
             ],
@@ -283,6 +325,7 @@ impl Store {
                 address_change_url: None,
                 change_method: ChangeMethod::Unknown,
                 address_status: AddressStatus::Unknown,
+                category: Category::Other,
                 source: IMPORT_SOURCE.into(),
                 note: String::new(),
             }
@@ -672,7 +715,7 @@ fn attach_vault_links(
 }
 
 fn service(row: &Row<'_>) -> rusqlite::Result<Service> {
-    // CHECK constraints keep both enums to their known values.
+    // CHECK constraints keep all enums to their known values.
     Ok(Service {
         id: row.get(0)?,
         fields: Fields {
@@ -681,11 +724,12 @@ fn service(row: &Row<'_>) -> rusqlite::Result<Service> {
             address_change_url: row.get(3)?,
             change_method: ChangeMethod::parse(&row.get::<_, String>(4)?).unwrap_or_default(),
             address_status: AddressStatus::parse(&row.get::<_, String>(5)?).unwrap_or_default(),
-            source: row.get(6)?,
-            note: row.get(7)?,
+            category: Category::parse(&row.get::<_, String>(6)?).unwrap_or_default(),
+            source: row.get(7)?,
+            note: row.get(8)?,
         },
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
         vault_links: Vec::new(),
     })
 }
@@ -713,8 +757,8 @@ fn insert(connection: &Connection, fields: &Fields) -> Result<i64, Error> {
     connection.execute(
         &format!(
             "INSERT INTO services (name, website_url, address_change_url, change_method, \
-             address_status, source, note, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, {NOW}, {NOW})"
+             address_status, category, source, note, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, {NOW}, {NOW})"
         ),
         params![
             fields.name,
@@ -722,6 +766,7 @@ fn insert(connection: &Connection, fields: &Fields) -> Result<i64, Error> {
             fields.address_change_url,
             fields.change_method.as_str(),
             fields.address_status.as_str(),
+            fields.category.as_str(),
             fields.source,
             fields.note,
         ],

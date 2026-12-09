@@ -59,6 +59,10 @@ const TESTS: &[Test] = &[
     ),
     test!("theme choice overrides the OS and persists", theme),
     test!(
+        "category filter, invalid URL fallback and category edit work at phone and desktop widths",
+        category_filter_and_edit
+    ),
+    test!(
         "vaultwarden: list, detail, sync modal and linked delete modal fit in both themes",
         vaultwarden_ui_and_modals
     ),
@@ -68,6 +72,19 @@ const TESTS: &[Test] = &[
 const DARK: &str = "rgb(25, 25, 25)";
 const LIGHT: &str = "rgb(250, 246, 239)";
 const STATUSES: [&str; 3] = ["old", "unknown", "changed"];
+const CATEGORIES: [&str; 11] = [
+    "bank",
+    "securities",
+    "credit_card",
+    "payment",
+    "insurance",
+    "utility",
+    "government",
+    "shopping",
+    "dev",
+    "web",
+    "other",
+];
 
 /// The server binary on a free port, with a throwaway database of fictional services.
 struct Ledger {
@@ -117,6 +134,7 @@ impl Ledger {
                         "address_change_url": (i % 2 == 1)
                             .then(|| format!("https://service{n}.example/address")),
                         "address_status": STATUSES[i % 3],
+                        "category": CATEGORIES[i % CATEGORIES.len()],
                         "change_method": if i % 4 == 0 { "phone_or_paper" } else { "member_page" },
                     }),
                 )
@@ -371,6 +389,14 @@ async fn keyboard(page: Arc<Page>, ledger: Arc<Ledger>) {
         Value::Null,
     )
     .await;
+    page.key("Tab").await;
+    page.until(
+        "the focus is on the category select, with a solid ring",
+        "const at = document.activeElement; \
+         return at?.matches('#service-category') && getComputedStyle(at).outlineStyle === 'solid';",
+        Value::Null,
+    )
+    .await;
     for expected in ["すべて", "旧住所", "不明", "変更済み"] {
         page.key("Tab").await;
         page.until(
@@ -428,6 +454,223 @@ async fn theme(page: Arc<Page>, ledger: Arc<Ledger>) {
     .await;
     choose_theme(&page, "自動").await;
     background(&page, "the page follows the dark system", DARK).await;
+}
+
+async fn check_category_viewports(
+    page: &Page,
+    ledger: &Ledger,
+    shot_dir: Option<&std::path::Path>,
+) {
+    for theme in ["light", "dark"] {
+        for (width, height) in [(1440, 900), (360, 800), (320, 640)] {
+            let label = format!("{theme}-{width}x{height}");
+            page.look(theme, width, height).await;
+            page.open(&ledger.url("/")).await;
+            page.until(
+                &format!("{label}: full list loaded"),
+                "return document.querySelectorAll('.card').length === 101;",
+                Value::Null,
+            )
+            .await;
+            let sw = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(sw, json!(width), "{label}: home overflows ({sw})");
+            if let Some(dir) = shot_dir {
+                page.screenshot(&dir.join(format!("home-{label}.png")))
+                    .await;
+            }
+
+            page.open(&ledger.url("/?status=old&category=bank")).await;
+            page.until(
+                &format!("{label}: filtered bank+old list loaded"),
+                "return document.querySelectorAll('.card').length > 0 \
+                 && document.querySelector('#service-category')?.value === 'bank';",
+                Value::Null,
+            )
+            .await;
+            let sw_filtered = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(
+                sw_filtered,
+                json!(width),
+                "{label}: filtered list overflows ({sw_filtered})"
+            );
+            if let Some(dir) = shot_dir {
+                page.screenshot(&dir.join(format!("filtered-{label}.png")))
+                    .await;
+            }
+
+            page.open(&ledger.url(&format!("/services/{}", ledger.first)))
+                .await;
+            page.until(
+                &format!("{label}: edit page loaded with category select"),
+                "return !!document.querySelector('select#category');",
+                Value::Null,
+            )
+            .await;
+            let sw_edit = page
+                .js("return document.documentElement.scrollWidth;", Value::Null)
+                .await;
+            assert_eq!(sw_edit, json!(width), "{label}: edit overflows ({sw_edit})");
+            if let Some(dir) = shot_dir {
+                page.js(
+                    "document.querySelector('select#category')?.scrollIntoView({block: 'center'});",
+                    Value::Null,
+                )
+                .await;
+                page.screenshot(&dir.join(format!("edit-{label}.png")))
+                    .await;
+            }
+        }
+    }
+}
+
+async fn check_category_edit_flow(page: &Page) {
+    // Edit category on an isolated throwaway server so parallel tests never see extra rows.
+    let edit_data = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let mut tries = 0..TRIES;
+    let (mut edit_server, edit_base) = loop {
+        assert!(tries.next().is_some(), "isolated edit server did not start");
+        let port = free_port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_service-ledger"))
+            .env("PORT", port.to_string())
+            .env("DB_PATH", edit_data.path().join("edit.db"))
+            .env("LOG_LEVEL", "off")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        if answers(&http, &base, &mut child).await {
+            break (child, base);
+        }
+        let _ = child.wait();
+    };
+    let created: Value = http
+        .post(format!("{edit_base}/api/services"))
+        .json(&json!({
+            "name": "Category Edit Target",
+            "address_status": "old",
+            "category": "other",
+            "source": "page test fixture"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let created_id = created["id"].as_i64().unwrap();
+    page.open(&format!("{edit_base}/services/{created_id}"))
+        .await;
+    page.until(
+        "edit target loaded",
+        "return document.querySelector('select#category')?.value === 'other';",
+        Value::Null,
+    )
+    .await;
+    page.js(
+        "const sel = document.querySelector('select#category'); \
+         sel.value = 'credit_card'; \
+         sel.dispatchEvent(new Event('change', { bubbles: true }));",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "save button",
+        "document.querySelector('button.btn-primary')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "returned to list after saving category",
+        "return location.pathname === '/' \
+         && document.querySelector('.card .category-tag')?.textContent.trim() === 'クレジットカード';",
+        Value::Null,
+    )
+    .await;
+    let saved: Value = http
+        .get(format!("{edit_base}/api/services/{created_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["category"], "credit_card", "category persisted");
+    let _ = edit_server.kill();
+    let _ = edit_server.wait();
+}
+
+/// Category filtering (alone and combined with status), invalid category fallback,
+/// 0-hit display, and category editing work cleanly across light/dark and 360px/1440px.
+async fn category_filter_and_edit(page: Arc<Page>, ledger: Arc<Ledger>) {
+    let shot_dir = std::env::var_os("CAPTURE_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+
+    // Invalid category in URL falls back to all categories without error.
+    page.look("light", 360, 800).await;
+    page.open(&ledger.url("/?category=invalid_cat")).await;
+    page.until(
+        "invalid category falls back to 101 cards",
+        "return document.querySelectorAll('.card').length === 101 \
+         && document.querySelector('#service-category')?.value === '';",
+        Value::Null,
+    )
+    .await;
+
+    // Filter by category=bank and status=old via UI controls.
+    page.js(
+        "const sel = document.querySelector('#service-category'); \
+         sel.value = 'bank'; \
+         sel.dispatchEvent(new Event('change', { bubbles: true }));",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "filtered to bank category",
+        "const tags = [...document.querySelectorAll('.card .category-tag')]; \
+         return location.search === '?category=bank' \
+           && tags.length > 0 \
+           && tags.every((t) => t.textContent.trim() === '銀行');",
+        Value::Null,
+    )
+    .await;
+
+    click(
+        page.as_ref(),
+        "old status chip",
+        "[...document.querySelectorAll('.chip')].find((b) => b.textContent.includes('旧住所'))",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "combined status=old and category=bank filter",
+        "const cards = [...document.querySelectorAll('.card')]; \
+         return location.search === '?status=old&category=bank' \
+           && cards.length > 0 \
+           && cards.every((c) => c.querySelector('.badge')?.textContent.trim() === '旧住所' \
+             && c.querySelector('.category-tag')?.textContent.trim() === '銀行');",
+        Value::Null,
+    )
+    .await;
+
+    check_category_viewports(&page, &ledger, shot_dir.as_deref()).await;
+
+    // 0-hit category + query shows the no-match message.
+    page.look("light", 360, 800).await;
+    page.open(&ledger.url("/?q=no-such-xyz&category=bank"))
+        .await;
+    page.until(
+        "zero-hit state shown",
+        "return document.querySelector('[role=status]')?.textContent.includes('一致するサービスがありません');",
+        Value::Null,
+    )
+    .await;
+
+    check_category_edit_flow(&page).await;
 }
 
 async fn start_vw_page_server(data: &tempfile::TempDir) -> (Child, String, i64) {

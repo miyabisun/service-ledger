@@ -18,8 +18,24 @@ function json(payload: unknown, status = 200): Response {
 
 function listed(services: Service[]): Response {
   const counts = { old: 0, changed: 0, unknown: 0 };
-  for (const s of services) counts[s.address_status] += 1;
-  return json({ services, counts });
+  const category_counts = {
+    bank: 0,
+    securities: 0,
+    credit_card: 0,
+    payment: 0,
+    insurance: 0,
+    utility: 0,
+    government: 0,
+    shopping: 0,
+    dev: 0,
+    web: 0,
+    other: 0,
+  };
+  for (const s of services) {
+    counts[s.address_status] += 1;
+    category_counts[s.category] += 1;
+  }
+  return json({ services, counts, category_counts });
 }
 
 /** A fake server answering `answer(method, url, body)`; anything else is a failure. */
@@ -46,6 +62,7 @@ const SERVICE: Service = {
   address_change_url: null,
   change_method: "bulk",
   address_status: "unknown",
+  category: "other",
   source: "fixture",
   note: "",
   created_at: "2026-09-26T00:00:00Z",
@@ -66,7 +83,23 @@ describe("App", () => {
       "fetch",
       vi.fn<typeof fetch>().mockImplementation((input) => {
         const payload = /^\/api\/services(\?|$)/.test(String(input))
-          ? { services: [SERVICE], counts: { old: 0, changed: 0, unknown: 1 } }
+          ? {
+              services: [SERVICE],
+              counts: { old: 0, changed: 0, unknown: 1 },
+              category_counts: {
+                bank: 0,
+                securities: 0,
+                credit_card: 0,
+                payment: 0,
+                insurance: 0,
+                utility: 0,
+                government: 0,
+                shopping: 0,
+                dev: 0,
+                web: 0,
+                other: 1,
+              },
+            }
           : SERVICE;
         return Promise.resolve(
           new Response(JSON.stringify(payload), { status: 200 }),
@@ -101,9 +134,10 @@ describe("App", () => {
       address_change_url: "https://flow.example.org/account/address",
       change_method: "member_page",
       address_status: "old",
+      category: "utility",
     };
     const fetchMock = serve((method, url, body) => {
-      if (method === "GET" && url === "/api/services?q=flow") {
+      if (method === "GET" && url === "/api/services?q=flow&category=utility") {
         return listed([flow]);
       }
       if (method === "GET" && url === "/api/services/7") return json(flow);
@@ -112,7 +146,7 @@ describe("App", () => {
         return json(flow);
       }
     });
-    window.history.replaceState(null, "", "/?q=flow");
+    window.history.replaceState(null, "", "/?q=flow&category=utility");
     render(App);
 
     const change = await screen.findByRole("link", {
@@ -139,9 +173,12 @@ describe("App", () => {
     });
     await fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
-    await waitFor(() => expect(path()).toBe("/?q=flow"));
+    await waitFor(() => expect(path()).toBe("/?q=flow&category=utility"));
     expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe(
       "flow",
+    );
+    expect((screen.getByLabelText("カテゴリ") as HTMLSelectElement).value).toBe(
+      "utility",
     );
     await waitFor(() =>
       expect(document.querySelector(".card .badge")?.textContent?.trim()).toBe(
@@ -151,6 +188,7 @@ describe("App", () => {
     const patch = fetchMock.mock.calls.find(([, init]) => init?.method);
     expect(JSON.parse(String(patch?.[1]?.body))).toMatchObject({
       address_status: "changed",
+      category: "utility",
       note: "2026-09 に会員ページで変更",
     });
   });

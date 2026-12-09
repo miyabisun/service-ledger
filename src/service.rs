@@ -37,6 +37,36 @@ pub enum ChangeMethod {
     Unknown,
 }
 
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    /// 銀行
+    Bank,
+    /// 証券
+    Securities,
+    /// クレジットカード
+    CreditCard,
+    /// 決済
+    Payment,
+    /// 保険
+    Insurance,
+    /// 光熱・通信
+    Utility,
+    /// 行政
+    Government,
+    /// ショッピング
+    Shopping,
+    /// 開発
+    Dev,
+    /// Web
+    Web,
+    /// その他
+    #[default]
+    Other,
+}
+
 impl AddressStatus {
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -77,6 +107,44 @@ impl ChangeMethod {
     }
 }
 
+impl Category {
+    pub const ALL: [Self; 11] = [
+        Self::Bank,
+        Self::Securities,
+        Self::CreditCard,
+        Self::Payment,
+        Self::Insurance,
+        Self::Utility,
+        Self::Government,
+        Self::Shopping,
+        Self::Dev,
+        Self::Web,
+        Self::Other,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bank => "bank",
+            Self::Securities => "securities",
+            Self::CreditCard => "credit_card",
+            Self::Payment => "payment",
+            Self::Insurance => "insurance",
+            Self::Utility => "utility",
+            Self::Government => "government",
+            Self::Shopping => "shopping",
+            Self::Dev => "dev",
+            Self::Web => "web",
+            Self::Other => "other",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == value)
+    }
+}
+
 /// Editable fields of one service after validation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fields {
@@ -85,6 +153,7 @@ pub struct Fields {
     pub address_change_url: Option<String>,
     pub change_method: ChangeMethod,
     pub address_status: AddressStatus,
+    pub category: Category,
     pub source: String,
     pub note: String,
 }
@@ -189,6 +258,9 @@ pub struct NewService {
     /// `old` / `changed` / `unknown` (default `unknown`).
     #[serde(default)]
     pub address_status: Option<AddressStatus>,
+    /// `bank` / `securities` / `credit_card` / `payment` / `insurance` / `utility` / `government` / `shopping` / `dev` / `web` / `other` (default `other`).
+    #[serde(default)]
+    pub category: Option<Category>,
     /// Where the service was found (e.g. "Gmail receipt 2026-04", "Bitwarden").
     pub source: String,
     /// Optional free-form memo.
@@ -212,6 +284,8 @@ pub struct Patch {
     #[serde(default)]
     pub address_status: Option<AddressStatus>,
     #[serde(default)]
+    pub category: Option<Category>,
+    #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
@@ -234,6 +308,7 @@ impl NewService {
             address_change_url: self.address_change_url,
             change_method: self.change_method.unwrap_or_default(),
             address_status: self.address_status.unwrap_or_default(),
+            category: self.category.unwrap_or_default(),
             source: self.source,
             note: self.note.unwrap_or_default(),
         }
@@ -258,6 +333,9 @@ impl Patch {
         }
         if let Some(v) = self.address_status {
             next.address_status = v;
+        }
+        if let Some(v) = self.category {
+            next.category = v;
         }
         if let Some(v) = self.source {
             next.source = v;
@@ -312,6 +390,7 @@ impl Fields {
             address_change_url: url("住所変更ページ URL", self.address_change_url)?,
             change_method: self.change_method,
             address_status: self.address_status,
+            category: self.category,
             source: single_line("根拠", &self.source, MAX_SOURCE, true)?,
             note,
         })
@@ -463,6 +542,7 @@ mod tests {
             address_change_url: None,
             change_method: ChangeMethod::Unknown,
             address_status: AddressStatus::Unknown,
+            category: Category::Other,
             source: "fixture".into(),
             note: String::new(),
         }
@@ -612,6 +692,18 @@ mod tests {
         let valid = new.validate().unwrap();
         assert_eq!(valid.address_status, AddressStatus::Unknown);
         assert_eq!(valid.change_method, ChangeMethod::Unknown);
+        assert_eq!(valid.category, Category::Other);
+        let bank: NewService = serde_json::from_value(
+            serde_json::json!({"name":"Example Bank","source":"test","category":"bank"}),
+        )
+        .unwrap();
+        assert_eq!(bank.validate().unwrap().category, Category::Bank);
+        assert!(
+            serde_json::from_value::<NewService>(
+                serde_json::json!({"name":"Example","source":"test","category":"invalid_cat"})
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_value::<NewService>(
                 serde_json::json!({"name":"Example","source":"test","password":"x"})
@@ -625,13 +717,20 @@ mod tests {
         let current = fields().validate().unwrap();
         let patch: Patch = serde_json::from_value(serde_json::json!({
             "website_url": null,
-            "address_status": "changed"
+            "address_status": "changed",
+            "category": "credit_card"
         }))
         .unwrap();
         let next = patch.apply(&current).unwrap();
         assert_eq!(next.website_url, None);
         assert_eq!(next.address_status, AddressStatus::Changed);
+        assert_eq!(next.category, Category::CreditCard);
         assert_eq!(next.name, current.name);
+        let omitted: Patch = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(omitted.apply(&next).unwrap().category, Category::CreditCard);
+        assert!(
+            serde_json::from_value::<Patch>(serde_json::json!({"category": "crypto"})).is_err()
+        );
         let bad: Patch = serde_json::from_value(serde_json::json!({"name": ""})).unwrap();
         assert!(bad.apply(&current).is_err());
         assert!(serde_json::from_value::<Patch>(serde_json::json!({"status":"old"})).is_err());
@@ -645,6 +744,23 @@ mod tests {
         for s in ["bulk", "member_page", "phone_or_paper", "unknown"] {
             assert_eq!(ChangeMethod::parse(s).unwrap().as_str(), s);
         }
+        for s in [
+            "bank",
+            "securities",
+            "credit_card",
+            "payment",
+            "insurance",
+            "utility",
+            "government",
+            "shopping",
+            "dev",
+            "web",
+            "other",
+        ] {
+            assert_eq!(Category::parse(s).unwrap().as_str(), s);
+        }
         assert_eq!(AddressStatus::parse("Old"), None);
+        assert_eq!(Category::parse("Bank"), None);
+        assert_eq!(Category::parse("crypto"), None);
     }
 }

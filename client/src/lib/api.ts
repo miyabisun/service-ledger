@@ -1,4 +1,4 @@
-import type { AddressStatus, ChangeMethod } from "./services";
+import type { AddressStatus, Category, ChangeMethod } from "./services";
 
 export type VaultLinkStatus = "confirmed" | "suggested";
 export type VaultLinkSource = "auto" | "manual";
@@ -41,6 +41,7 @@ export interface Service {
   address_change_url: string | null;
   change_method: ChangeMethod;
   address_status: AddressStatus;
+  category: Category;
   source: string;
   note: string;
   created_at: string;
@@ -56,6 +57,7 @@ export type ServiceFields = Omit<
 export interface ServiceList {
   services: Service[];
   counts: Record<AddressStatus, number>;
+  category_counts: Record<Category, number>;
 }
 
 /** A response the server rejected, with its `{error, code, existing_id}` body. */
@@ -90,7 +92,7 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export function fetchServices(
-  params: { q: string; status: string },
+  params: { q: string; status: string; category?: string },
   signal?: AbortSignal,
 ): Promise<ServiceList> {
   const search = new URLSearchParams();
@@ -99,6 +101,9 @@ export function fetchServices(
   }
   if (params.status) {
     search.set("address_status", params.status);
+  }
+  if (params.category) {
+    search.set("category", params.category);
   }
   const query = search.toString();
   return request(`/api/services${query ? `?${query}` : ""}`, { signal });

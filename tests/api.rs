@@ -89,6 +89,7 @@ async fn http_registers_searches_updates_and_deletes() {
                 "address_change_url": "https://www.example.com/account/address",
                 "change_method": "member_page",
                 "address_status": "old",
+                "category": "utility",
                 "source": "fictional invoice mail",
                 "note": "line one\nline two",
             }),
@@ -97,26 +98,52 @@ async fn http_registers_searches_updates_and_deletes() {
     assert_eq!(status, StatusCode::CREATED, "{mobile}");
     assert_eq!(mobile["address_status"], "old");
     assert_eq!(mobile["change_method"], "member_page");
+    assert_eq!(mobile["category"], "utility");
     assert!(mobile["created_at"].as_str().unwrap().ends_with('Z'));
     let id = mobile["id"].as_i64().unwrap();
 
-    for (name, url, status) in [
-        ("Example Power", "https://power.example.net", "unknown"),
-        ("100% Example Water", "https://water.example.org", "changed"),
+    for (name, url, status, category) in [
+        (
+            "Example Power",
+            "https://power.example.net",
+            "unknown",
+            Some("utility"),
+        ),
+        (
+            "100% Example Water",
+            "https://water.example.org",
+            "changed",
+            None,
+        ),
+        (
+            "Example Bank",
+            "https://bank.example.jp",
+            "old",
+            Some("bank"),
+        ),
     ] {
-        let (code, body) = ledger
-            .json(
-                "POST",
-                "/api/services",
-                json!({"name": name, "website_url": url, "address_status": status, "source": "fixture"}),
-            )
-            .await;
+        let mut payload = json!({
+            "name": name,
+            "website_url": url,
+            "address_status": status,
+            "source": "fixture"
+        });
+        if let Some(cat) = category {
+            payload["category"] = json!(cat);
+        }
+        let (code, body) = ledger.json("POST", "/api/services", payload).await;
         assert_eq!(code, StatusCode::CREATED, "{body}");
+        assert_eq!(body["category"], category.unwrap_or("other"));
     }
 
     assert_eq!(
         ledger.names("/api/services").await,
-        ["100% Example Water", "Example Mobile", "Example Power"]
+        [
+            "100% Example Water",
+            "Example Bank",
+            "Example Mobile",
+            "Example Power"
+        ]
     );
     assert_eq!(
         ledger.names("/api/services?q=POWER").await,
@@ -140,38 +167,99 @@ async fn http_registers_searches_updates_and_deletes() {
     );
     assert_eq!(
         ledger.names("/api/services?address_status=old").await,
+        ["Example Bank", "Example Mobile"]
+    );
+    assert_eq!(
+        ledger.names("/api/services?category=bank").await,
+        ["Example Bank"]
+    );
+    assert_eq!(
+        ledger.names("/api/services?category=utility").await,
+        ["Example Mobile", "Example Power"]
+    );
+    assert_eq!(
+        ledger
+            .names("/api/services?category=utility&address_status=old")
+            .await,
         ["Example Mobile"]
+    );
+    assert_eq!(
+        ledger
+            .names("/api/services?q=example&category=utility&address_status=unknown")
+            .await,
+        ["Example Power"]
+    );
+    assert_eq!(
+        ledger.names("/api/services?category=").await,
+        [
+            "100% Example Water",
+            "Example Bank",
+            "Example Mobile",
+            "Example Power"
+        ]
     );
     assert_eq!(
         ledger
             .names("/api/services?change_method=unknown&q=example")
             .await,
-        ["100% Example Water", "Example Power"]
+        ["100% Example Water", "Example Bank", "Example Power"]
     );
     let (_, listed) = ledger
         .send("GET", "/api/services?q=example&address_status=old", None)
         .await;
     assert_eq!(
         listed["counts"],
-        json!({"old": 1, "changed": 1, "unknown": 1})
+        json!({"old": 2, "changed": 1, "unknown": 1})
     );
+    assert_eq!(listed["category_counts"]["bank"], 1);
+    assert_eq!(listed["category_counts"]["utility"], 1);
+    assert_eq!(listed["category_counts"]["other"], 0);
+    let (_, by_cat) = ledger
+        .send(
+            "GET",
+            "/api/services?q=example&category=utility&address_status=old",
+            None,
+        )
+        .await;
+    assert_eq!(
+        by_cat["counts"],
+        json!({"old": 1, "changed": 0, "unknown": 1})
+    );
+    assert_eq!(by_cat["category_counts"]["bank"], 1);
+    assert_eq!(by_cat["category_counts"]["utility"], 1);
     let (status, _) = ledger
         .send("GET", "/api/services?address_status=moved", None)
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, error) = ledger
+        .send("GET", "/api/services?category=crypto", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid");
 
     let (status, updated) = ledger
         .json(
             "PATCH",
             &format!("/api/services/{id}"),
-            json!({"address_status": "changed", "website_url": null}),
+            json!({"address_status": "changed", "category": "payment", "website_url": null}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["address_status"], "changed");
+    assert_eq!(updated["category"], "payment");
     assert_eq!(updated["website_url"], Value::Null);
     assert_eq!(updated["address_change_url"], mobile["address_change_url"]);
     assert_eq!(updated["created_at"], mobile["created_at"]);
+
+    let (status, bad_patch) = ledger
+        .json(
+            "PATCH",
+            &format!("/api/services/{id}"),
+            json!({"category": "crypto"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_patch["code"], "invalid");
 
     let (status, got) = ledger
         .send("GET", &format!("/api/services/{id}"), None)
@@ -194,7 +282,7 @@ async fn http_registers_searches_updates_and_deletes() {
     let ledger = ledger.reopen();
     assert_eq!(
         ledger.names("/api/services").await,
-        ["100% Example Water", "Example Power"]
+        ["100% Example Water", "Example Bank", "Example Power"]
     );
 }
 
@@ -218,6 +306,7 @@ async fn http_rejects_invalid_input_and_duplicates() {
         json!({"name": "No source"}),
         json!({"name": "Password", "source": "fixture", "password": "hunter2"}),
         json!({"name": "Status", "source": "fixture", "address_status": "moved"}),
+        json!({"name": "Category", "source": "fixture", "category": "crypto"}),
     ] {
         let (status, error) = ledger.json("POST", "/api/services", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {error}");
@@ -472,21 +561,34 @@ async fn mcp_registers_searches_updates_and_deletes() {
         app,
         session,
         "service_create",
-        json!({"name":"Example Mobile","website_url":"https://example.com","address_status":"old","source":"fictional mail"}),
+        json!({"name":"Example Mobile","website_url":"https://example.com","address_status":"old","category":"utility","source":"fictional mail"}),
     )
     .await;
     assert!(!error, "{created}");
+    assert_eq!(created["category"], "utility");
     let id = created["id"].as_i64().unwrap();
     for n in 0..3 {
-        let (error, _) = call(
+        let (error, shop) = call(
             app,
             session,
             "service_create",
-            json!({"name": format!("Example Shop {n}"), "source": "fixture"}),
+            json!({"name": format!("Example Shop {n}"), "category": "shopping", "source": "fixture"}),
         )
         .await;
         assert!(!error);
+        assert_eq!(shop["category"], "shopping");
     }
+    let (error, bad_cat) = call(
+        app,
+        session,
+        "service_create",
+        json!({"name":"Bad Category","category":"crypto","source":"fixture"}),
+    )
+    .await;
+    assert!(
+        error,
+        "invalid category in service_create is rejected: {bad_cat}"
+    );
     let (error, duplicate) = call(
         app,
         session,
@@ -534,17 +636,47 @@ async fn mcp_registers_searches_updates_and_deletes() {
     .await;
     assert_eq!(old["services"][0]["id"], id);
     assert_eq!(old["counts"]["unknown"], 3);
+    assert_eq!(old["category_counts"]["utility"], 1);
+    assert_eq!(old["category_counts"]["shopping"], 0);
+
+    let (error, shops) = call(
+        app,
+        session,
+        "service_search",
+        json!({"category":"shopping"}),
+    )
+    .await;
+    assert!(!error, "{shops}");
+    assert_eq!(shops["total"], 3);
+    assert_eq!(shops["counts"]["unknown"], 3);
+    assert_eq!(shops["counts"]["old"], 0);
+    assert_eq!(shops["category_counts"]["utility"], 1);
+    assert_eq!(shops["category_counts"]["shopping"], 3);
+
+    let (error, invalid_search) =
+        call(app, session, "service_search", json!({"category":"crypto"})).await;
+    assert!(error);
+    assert_eq!(invalid_search["code"], "invalid");
 
     let (error, updated) = call(
         app,
         session,
         "service_update",
-        json!({"id": id, "changes": {"address_status": "changed", "note": "done by fixture"}}),
+        json!({"id": id, "changes": {"address_status": "changed", "category": "bank", "note": "done by fixture"}}),
     )
     .await;
     assert!(!error, "{updated}");
     assert_eq!(updated["address_status"], "changed");
+    assert_eq!(updated["category"], "bank");
     assert_eq!(updated["website_url"], "https://example.com");
+    let (error, _) = call(
+        app,
+        session,
+        "service_update",
+        json!({"id": id, "changes": {"category": "crypto"}}),
+    )
+    .await;
+    assert!(error, "invalid category update is rejected");
     let (error, _) = call(
         app,
         session,

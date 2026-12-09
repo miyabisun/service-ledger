@@ -19,6 +19,7 @@ const SERVICE: Service = {
   address_change_url: null,
   change_method: "unknown",
   address_status: "old",
+  category: "other",
   source: "fictional mail",
   note: "memo",
   created_at: "2026-09-26T00:00:00Z",
@@ -54,14 +55,19 @@ describe("Edit", () => {
   }
 
   it("saves the whole form as a PATCH and returns to the filtered list", async () => {
-    rememberListSearch("?status=old");
+    rememberListSearch("?status=old&category=securities");
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(json(SERVICE))
-      .mockResolvedValueOnce(json({ ...SERVICE, address_status: "changed" }));
+      .mockResolvedValueOnce(
+        json({ ...SERVICE, address_status: "changed", category: "securities" }),
+      );
     await open(fetchMock);
 
     await fireEvent.click(screen.getByRole("radio", { name: "変更済み" }));
+    await fireEvent.change(screen.getByLabelText("カテゴリ"), {
+      target: { value: "securities" },
+    });
     await fireEvent.input(screen.getByLabelText("住所変更ページ URL"), {
       target: { value: "https://www.example.com/address" },
     });
@@ -76,7 +82,7 @@ describe("Edit", () => {
     await fireEvent.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => expect(window.location.pathname).toBe("/"));
-    expect(window.location.search).toBe("?status=old");
+    expect(window.location.search).toBe("?status=old&category=securities");
     const [url, init] = fetchMock.mock.calls[1];
     expect(url).toBe("/api/services/5");
     expect(init?.method).toBe("PATCH");
@@ -86,6 +92,7 @@ describe("Edit", () => {
       address_change_url: "https://www.example.com/address",
       change_method: "unknown",
       address_status: "changed",
+      category: "securities",
       source: "fictional mail",
       note: "memo",
     });

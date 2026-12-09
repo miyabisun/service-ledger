@@ -16,11 +16,13 @@
   import { listHref } from "../lib/listReturn";
   import { navigate } from "../lib/router.svelte";
   import {
+    CATEGORY_LABELS,
     displayHost,
     isWebUrl,
     METHOD_LABELS,
     STATUS_LABELS,
     type AddressStatus,
+    type Category,
     type ChangeMethod,
   } from "../lib/services";
   import { onVaultSynced } from "../lib/vaultSync";
@@ -71,6 +73,7 @@
 
   const statuses = Object.entries(STATUS_LABELS) as [AddressStatus, string][];
   const methods = Object.entries(METHOD_LABELS) as [ChangeMethod, string][];
+  const categories = Object.entries(CATEGORY_LABELS) as [Category, string][];
 
   let controller: AbortController | undefined;
   let itemsController: AbortController | undefined;
@@ -95,6 +98,7 @@
         address_change_url: loaded.address_change_url ?? "",
         change_method: loaded.change_method,
         address_status: loaded.address_status,
+        category: loaded.category,
         source: loaded.source,
         note: loaded.note,
       };
@@ -348,6 +352,23 @@
           maxlength="200"
           bind:value={form.name}
         />
+      </div>
+
+      <div class="field">
+        <label for="category">カテゴリ</label>
+        <select
+          id="category"
+          value={form.category}
+          onchange={(event) => {
+            if (form) {
+              form.category = event.currentTarget.value as Category;
+            }
+          }}
+        >
+          {#each categories as [value, label] (value)}
+            <option {value}>{label}</option>
+          {/each}
+        </select>
       </div>
 
       <div class="field">
@@ -698,7 +719,7 @@
   .field
     min-width: 0
 
-  input[type="text"], input[type="url"], input[type="search"], textarea
+  input[type="text"], input[type="url"], input[type="search"], select, textarea
     width: 100%
     min-width: 0
     padding: var(--sp-2)
@@ -712,6 +733,14 @@
 
     &:focus
       border-color: var(--c-accent)
+
+  select
+    min-height: 44px
+    cursor: pointer
+
+    option
+      background: var(--c-surface-raised)
+      color: var(--c-on-surface)
 
   textarea
     resize: vertical

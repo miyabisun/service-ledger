@@ -635,7 +635,7 @@ async fn bitwarden_json_import_preserves_cipher_id_without_vw_config() {
 }
 
 #[test]
-fn schema_v1_migrates_cleanly_to_v2() {
+fn schema_v1_migrates_cleanly_to_v3() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("v1.db");
     {
@@ -665,6 +665,10 @@ fn schema_v1_migrates_cleanly_to_v2() {
     let store = Store::open(&db_path).unwrap();
     let svc = store.get(1).unwrap();
     assert_eq!(svc.fields.name, "Legacy Service");
+    assert_eq!(
+        svc.fields.category,
+        service_ledger::service::Category::Other
+    );
     assert!(svc.vault_links.is_empty());
     let summary = store
         .sync_vault_items(&[service_ledger::vaultwarden::VaultItemInput {
@@ -677,4 +681,102 @@ fn schema_v1_migrates_cleanly_to_v2() {
     let svc_after = store.get(1).unwrap();
     assert_eq!(svc_after.vault_links.len(), 1);
     assert_eq!(svc_after.vault_links[0].cipher_id, "legacy-cipher-1");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
+}
+
+#[test]
+fn schema_v2_migrates_cleanly_to_v3() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v2.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE services (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                website_url TEXT,
+                address_change_url TEXT,
+                change_method TEXT NOT NULL
+                    CHECK (change_method IN ('bulk', 'member_page', 'phone_or_paper', 'unknown')),
+                address_status TEXT NOT NULL
+                    CHECK (address_status IN ('old', 'changed', 'unknown')),
+                source TEXT NOT NULL,
+                note TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE INDEX services_address_status ON services (address_status);
+             CREATE TABLE vault_items (
+                cipher_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                uris_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+             );
+             CREATE TABLE service_vault_links (
+                service_id INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+                cipher_id TEXT NOT NULL REFERENCES vault_items(cipher_id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK (status IN ('confirmed', 'suggested', 'rejected')),
+                source TEXT NOT NULL CHECK (source IN ('auto', 'manual')),
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (service_id, cipher_id)
+             );
+             CREATE INDEX service_vault_links_cipher ON service_vault_links (cipher_id);
+             CREATE TABLE vault_sync_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_synced_at TEXT
+             );
+             INSERT INTO services (name, website_url, address_change_url, change_method, address_status, source, note, created_at, updated_at)
+             VALUES ('V2 Bank', 'https://v2bank.example.jp', NULL, 'member_page', 'old', 'v2', 'note', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z');
+             INSERT INTO vault_items (cipher_id, name, uris_json, updated_at)
+             VALUES ('v2-cipher-1', 'V2 Bank', '[\"https://v2bank.example.jp\"]', '2026-02-01T00:00:00Z');
+             INSERT INTO service_vault_links (service_id, cipher_id, status, source, updated_at)
+             VALUES (1, 'v2-cipher-1', 'confirmed', 'manual', '2026-02-01T00:00:00Z');
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&db_path).unwrap();
+    let svc = store.get(1).unwrap();
+    assert_eq!(svc.fields.name, "V2 Bank");
+    assert_eq!(
+        svc.fields.category,
+        service_ledger::service::Category::Other
+    );
+    assert_eq!(svc.vault_links.len(), 1);
+    assert_eq!(svc.vault_links[0].cipher_id, "v2-cipher-1");
+
+    let updated = store
+        .update(
+            1,
+            service_ledger::service::Patch {
+                category: Some(service_ledger::service::Category::Bank),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        updated.fields.category,
+        service_ledger::service::Category::Bank
+    );
+
+    let found = store
+        .search(&service_ledger::db::Filter {
+            category: Some(service_ledger::service::Category::Bank),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(found.services.len(), 1);
+    assert_eq!(found.category_counts["bank"], 1);
+    assert_eq!(found.category_counts["other"], 0);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
 }

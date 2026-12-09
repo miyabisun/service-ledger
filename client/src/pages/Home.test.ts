@@ -19,6 +19,7 @@ function service(overrides: Partial<Service>): Service {
     address_change_url: "https://www.example.com/account/address",
     change_method: "member_page",
     address_status: "old",
+    category: "utility",
     source: "fixture",
     note: "",
     created_at: "2026-09-26T00:00:00Z",
@@ -37,13 +38,32 @@ const SERVICES = [
     address_change_url: "javascript:alert(1)",
     change_method: "phone_or_paper",
     address_status: "changed",
+    category: "bank",
   }),
 ];
 
 function listResponse(services: Service[]): Response {
   const counts = { old: 0, changed: 0, unknown: 0 };
-  for (const s of services) counts[s.address_status] += 1;
-  return new Response(JSON.stringify({ services, counts }), { status: 200 });
+  const category_counts = {
+    bank: 0,
+    securities: 0,
+    credit_card: 0,
+    payment: 0,
+    insurance: 0,
+    utility: 0,
+    government: 0,
+    shopping: 0,
+    dev: 0,
+    web: 0,
+    other: 0,
+  };
+  for (const s of services) {
+    counts[s.address_status] += 1;
+    category_counts[s.category] += 1;
+  }
+  return new Response(JSON.stringify({ services, counts, category_counts }), {
+    status: 200,
+  });
 }
 
 function listContainer(): HTMLElement {
@@ -72,6 +92,7 @@ describe("Home", () => {
 
     const edit = screen.getByRole("link", { name: /Example Mobile\s*旧住所/ });
     expect(edit.getAttribute("href")).toBe("/services/1");
+    expect(edit.textContent).toContain("光熱・通信");
     expect(edit.textContent).toContain("会員ページ · example.com");
     const change = screen.getByRole("link", {
       name: "Example Mobile の住所変更ページ (新しいタブ)",
@@ -91,23 +112,39 @@ describe("Home", () => {
     expect(
       screen.getByRole("button", { name: /旧住所/ }).textContent,
     ).toContain("1");
+    const categorySelect = screen.getByLabelText(
+      "カテゴリ",
+    ) as HTMLSelectElement;
+    expect(categorySelect.options[0].textContent).toContain("すべて (2)");
+    expect(
+      [...categorySelect.options].find((o) => o.value === "bank")?.textContent,
+    ).toContain("銀行 (1)");
   });
 
-  it("sends search and status to the server and mirrors them in the URL", async () => {
+  it("sends search, status and category to the server and mirrors them in the URL", async () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockImplementation(() => Promise.resolve(listResponse(SERVICES)));
     vi.stubGlobal("fetch", fetchMock);
-    window.history.replaceState(null, "", "/?q=mobile&status=old");
+    window.history.replaceState(
+      null,
+      "",
+      "/?q=mobile&status=old&category=utility",
+    );
     render(Home);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(String(fetchMock.mock.calls[0][0])).toBe(
-      "/api/services?q=mobile&address_status=old",
+      "/api/services?q=mobile&address_status=old&category=utility",
     );
     const input = screen.getByRole("searchbox", {
       name: "名前・URL・メモで検索",
     }) as HTMLInputElement;
     expect(input.value).toBe("mobile");
+    const categorySelect = screen.getByLabelText(
+      "カテゴリ",
+    ) as HTMLSelectElement;
+    expect(categorySelect.value).toBe("utility");
+    expect(categorySelect.dataset.active).toBe("true");
     expect(
       screen
         .getByRole("button", { name: /旧住所/ })
@@ -115,14 +152,31 @@ describe("Home", () => {
     ).toBe("true");
 
     await fireEvent.click(screen.getByRole("button", { name: /すべて/ }));
+    await fireEvent.change(categorySelect, { target: { value: "bank" } });
     await fireEvent.input(input, { target: { value: "power" } });
     await waitFor(() =>
       expect(String(fetchMock.mock.lastCall?.[0])).toBe(
-        "/api/services?q=power",
+        "/api/services?q=power&category=bank",
       ),
     );
-    expect(window.location.search).toBe("?q=power");
-    expect(listHref()).toBe("/?q=power");
+    expect(window.location.search).toBe("?q=power&category=bank");
+    expect(listHref()).toBe("/?q=power&category=bank");
+  });
+
+  it("ignores an invalid category in the URL and falls back to all", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockImplementation(() => Promise.resolve(listResponse(SERVICES)));
+    vi.stubGlobal("fetch", fetchMock);
+    window.history.replaceState(null, "", "/?category=crypto");
+    render(Home);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/api/services");
+    const categorySelect = screen.getByLabelText(
+      "カテゴリ",
+    ) as HTMLSelectElement;
+    expect(categorySelect.value).toBe("");
+    expect(window.location.search).toBe("");
   });
 
   it("search and status filter stay in the URL across reloads", async () => {
@@ -203,6 +257,18 @@ describe("Home", () => {
 
     await fireEvent.input(screen.getByRole("searchbox"), {
       target: { value: "missing" },
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("status").textContent).toBe(
+        "一致するサービスがありません",
+      ),
+    );
+
+    await fireEvent.input(screen.getByRole("searchbox"), {
+      target: { value: "" },
+    });
+    await fireEvent.change(screen.getByLabelText("カテゴリ"), {
+      target: { value: "bank" },
     });
     await waitFor(() =>
       expect(screen.getByRole("status").textContent).toBe(
