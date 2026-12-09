@@ -12,9 +12,10 @@ use zeroize::Zeroize;
 
 use crate::{
     AppContext, Error, bitwarden,
-    db::{Filter, ImportResult, SearchResult, SyncSummary},
+    db::{Filter, ImportResult, SearchResult, SyncSummary, VaultItemsFilter},
     service::{
-        AddressStatus, Category, ChangeMethod, NewService, Patch, Service, VaultItemSummary,
+        AddressStatus, Category, CategoryGroup, ChangeMethod, NewService, Patch, Service,
+        VaultItemSummary, VaultLinkFilter,
     },
     vaultwarden_push::{
         FolderProtection, VaultPushApplyResponse, VaultPushOptions, VaultPushPreviewResponse,
@@ -29,6 +30,8 @@ pub struct ListQuery {
     address_status: Option<String>,
     change_method: Option<String>,
     category: Option<String>,
+    category_group: Option<String>,
+    vault_link: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +43,10 @@ pub struct DeleteQuery {
 #[derive(Deserialize)]
 pub struct VaultItemsQuery {
     q: Option<String>,
+    #[serde(default)]
+    unlinked_only: bool,
+    #[serde(default)]
+    exclude_non_services: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,12 +81,18 @@ pub struct VaultStatusResponse {
     pub public_url: String,
     pub item_count: usize,
     pub confirmed_link_count: usize,
+    pub suggested_link_count: usize,
+    pub unlinked_service_count: usize,
+    pub unlinked_item_count: usize,
     pub last_synced_at: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct VaultItemsResponse {
     pub items: Vec<VaultItemSummary>,
+    pub total_count: usize,
+    pub non_service_count: usize,
+    pub excluded_non_service_count: usize,
 }
 
 /// Build a filter from wire values; empty strings mean "any".
@@ -88,6 +101,8 @@ pub fn filter(
     address_status: Option<&str>,
     change_method: Option<&str>,
     category: Option<&str>,
+    category_group: Option<&str>,
+    vault_link: Option<&str>,
 ) -> Result<Filter, Error> {
     let status = match address_status.filter(|s| !s.is_empty()) {
         None => None,
@@ -113,11 +128,25 @@ pub fn filter(
             )
         })?),
     };
+    let category_group = match category_group.filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(CategoryGroup::parse(s).ok_or_else(|| {
+            Error::Invalid("category_group は essential のみ指定できます".into())
+        })?),
+    };
+    let vault_link = match vault_link.filter(|s| !s.is_empty()) {
+        None => None,
+        Some(s) => Some(VaultLinkFilter::parse(s).ok_or_else(|| {
+            Error::Invalid("vault_link は confirmed / suggested / unlinked のいずれかです".into())
+        })?),
+    };
     Ok(Filter {
         query,
         address_status: status,
         change_method: method,
         category,
+        category_group,
+        vault_link,
     })
 }
 
@@ -144,6 +173,8 @@ pub async fn list(
         query.address_status.as_deref(),
         query.change_method.as_deref(),
         query.category.as_deref(),
+        query.category_group.as_deref(),
+        query.vault_link.as_deref(),
     )?;
     state.store.search(&filter).map(Json)
 }
@@ -201,6 +232,9 @@ pub async fn vaultwarden_status(
         public_url: config.public_url.clone(),
         item_count: cache.item_count,
         confirmed_link_count: cache.confirmed_link_count,
+        suggested_link_count: cache.suggested_link_count,
+        unlinked_service_count: cache.unlinked_service_count,
+        unlinked_item_count: cache.unlinked_item_count,
         last_synced_at: cache.last_synced_at,
     }))
 }
@@ -289,8 +323,17 @@ pub async fn vaultwarden_items(
     State(state): State<AppState>,
     Query(query): Query<VaultItemsQuery>,
 ) -> Result<Json<VaultItemsResponse>, Error> {
-    let items = state.store.list_vault_items(query.q.as_deref())?;
-    Ok(Json(VaultItemsResponse { items }))
+    let listed = state.store.list_vault_items_filtered(&VaultItemsFilter {
+        query: query.q.as_deref(),
+        unlinked_only: query.unlinked_only,
+        exclude_non_services: query.exclude_non_services,
+    })?;
+    Ok(Json(VaultItemsResponse {
+        items: listed.items,
+        total_count: listed.total_count,
+        non_service_count: listed.non_service_count,
+        excluded_non_service_count: listed.excluded_non_service_count,
+    }))
 }
 
 pub async fn confirm_vault_link(

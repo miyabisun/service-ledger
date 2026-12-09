@@ -165,6 +165,16 @@ fn key_spec_maps_supported_keys_and_modifiers() {
         "Enter should use keyDown with carriage return text"
     );
     assert_eq!(
+        cdp::key_spec("ArrowLeft").map(|k| k.virtual_key),
+        Some(37),
+        "ArrowLeft should map to virtual key 37"
+    );
+    assert_eq!(
+        cdp::key_spec("ArrowRight").map(|k| k.virtual_key),
+        Some(39),
+        "ArrowRight should map to virtual key 39"
+    );
+    assert_eq!(
         cdp::key_spec("UnknownKey"),
         None,
         "unknown key should return None"

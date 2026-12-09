@@ -1,4 +1,6 @@
 //! Pure matching engine between ledger services and cached Vaultwarden items.
+use std::net::Ipv4Addr;
+
 use crate::service::host_of;
 pub use crate::service::registrable_domain;
 
@@ -147,6 +149,196 @@ pub fn classify_match(
     None
 }
 
+const LOCAL_HOST_SUFFIXES: &[&str] = &[
+    ".localhost",
+    ".local",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".internal",
+    ".localdomain",
+    ".intranet",
+    ".corp",
+    ".ts.net",
+    ".nip.io",
+    ".sslip.io",
+    ".invalid",
+];
+
+const NON_SERVICE_EN_PHRASES: &[&str] = &[
+    "api token",
+    "api key",
+    "access token",
+    "personal access token",
+    "bearer token",
+    "bot token",
+    "auth token",
+    "dev token",
+    "refresh token",
+    "webhook secret",
+    "client secret",
+    "oauth secret",
+    "secret key",
+    "signing key",
+    "ssh key",
+    "gpg key",
+    "pgp key",
+    "private key",
+    "public key",
+    "deploy key",
+    "recovery code",
+    "backup code",
+    "app password",
+    "service account",
+    "basic auth",
+    "wi-fi",
+    "local dev",
+    "dev server",
+    "test account",
+];
+
+const NON_SERVICE_EN_TOKENS: &[&str] = &[
+    "token",
+    "pat",
+    "apikey",
+    "totp",
+    "ssh",
+    "htpasswd",
+    "htaccess",
+    "wifi",
+    "ssid",
+    "nas",
+    "proxmox",
+    "pve",
+    "idrac",
+    "ipmi",
+    "bmc",
+    "esxi",
+    "localhost",
+];
+
+const NON_SERVICE_JA_MARKERS: &[&str] = &[
+    "apiキー",
+    "apiトークン",
+    "アクセストークン",
+    "開発用トークン",
+    "トークン",
+    "シークレット",
+    "秘密鍵",
+    "ssh鍵",
+    "リカバリーコード",
+    "バックアップコード",
+    "アプリパスワード",
+    "ルーター",
+    "無線lan",
+    "ローカル",
+    "開発用",
+    "検証用",
+    "テスト用",
+];
+
+/// Return true when a lowercased host points to a local, private, intranet, or raw IP target.
+#[must_use]
+pub fn is_local_or_private_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return true;
+    }
+    if host == "localhost" {
+        return true;
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        return true;
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if !host.contains('.') {
+        return true;
+    }
+    LOCAL_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+}
+
+fn contains_ipv4_literal(text: &str) -> bool {
+    for part in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        if part.parse::<Ipv4Addr>().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_en_phrase(normalized: &str, phrase: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = normalized[start..].find(phrase) {
+        let abs = start + pos;
+        let end = abs + phrase.len();
+        let before_ok = normalized[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = normalized[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_non_service_name(name: &str, has_public_uri: bool) -> bool {
+    let normalized = normalize_name(name);
+    if normalized.is_empty() {
+        return true;
+    }
+    if NON_SERVICE_JA_MARKERS
+        .iter()
+        .any(|marker| normalized.contains(marker))
+    {
+        return true;
+    }
+    if NON_SERVICE_EN_PHRASES
+        .iter()
+        .any(|phrase| contains_en_phrase(&normalized, phrase))
+    {
+        return true;
+    }
+    for token in normalized.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if !token.is_empty() && NON_SERVICE_EN_TOKENS.contains(&token) {
+            return true;
+        }
+    }
+    if !has_public_uri && contains_ipv4_literal(&normalized) {
+        return true;
+    }
+    false
+}
+
+/// Return true when a cached Vaultwarden item looks like a non-service entry
+/// (local IP/LAN host, dev token, API key, SSH/recovery secret, router/Wi-Fi, etc.).
+#[must_use]
+pub fn is_non_service_vault_item(name: &str, uris: &[String]) -> bool {
+    let mut has_any_uri = false;
+    let mut has_public_uri = false;
+    for uri in uris {
+        has_any_uri = true;
+        if let Some(host) = host_of(uri)
+            && !is_local_or_private_host(&host)
+        {
+            has_public_uri = true;
+        }
+    }
+    if has_any_uri && !has_public_uri {
+        return true;
+    }
+    has_non_service_name(name, has_public_uri)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +411,98 @@ mod tests {
             classify_match("Example Water", None, "Example Power", &[]),
             None
         );
+    }
+
+    #[test]
+    fn local_and_private_hosts_are_detected() {
+        for host in [
+            "localhost",
+            "app.localhost",
+            "127.0.0.1",
+            "192.168.1.1",
+            "10.0.0.5",
+            "172.16.0.10",
+            "100.64.1.20",
+            "[::1]",
+            "[fe80::1]",
+            "homeserver",
+            "nas.local",
+            "router.lan",
+            "pve.home.arpa",
+            "grafana.internal",
+            "box.ts.net",
+        ] {
+            assert!(
+                is_local_or_private_host(host),
+                "expected local/private host: {host}"
+            );
+        }
+        for host in [
+            "smbc.co.jp",
+            "amazon.co.jp",
+            "github.com",
+            "service001.example",
+            "accounts.google.com",
+        ] {
+            assert!(
+                !is_local_or_private_host(host),
+                "expected public web host: {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_service_vault_items_exclude_local_ips_and_dev_tokens() {
+        assert!(is_non_service_vault_item(
+            "Home Router",
+            &["http://192.168.1.1".into()]
+        ));
+        assert!(is_non_service_vault_item(
+            "Local Dev App",
+            &["http://localhost:3000".into()]
+        ));
+        assert!(is_non_service_vault_item(
+            "Home NAS",
+            &["https://nas.local:5001".into()]
+        ));
+        assert!(is_non_service_vault_item(
+            "Tailscale Box",
+            &["http://box.ts.net:8080".into()]
+        ));
+        assert!(is_non_service_vault_item(
+            "GitHub Personal Access Token",
+            &["https://github.com".into()]
+        ));
+        assert!(is_non_service_vault_item(
+            "Cloudflare API Key",
+            &["https://dash.cloudflare.com".into()]
+        ));
+        assert!(is_non_service_vault_item("開発用トークン (staging)", &[]));
+        assert!(is_non_service_vault_item("自宅 Wi-Fi ルーター", &[]));
+        assert!(is_non_service_vault_item("10.0.0.12 admin", &[]));
+        assert!(is_non_service_vault_item("Server SSH Key", &[]));
+    }
+
+    #[test]
+    fn non_service_classifier_keeps_major_web_services() {
+        assert!(!is_non_service_vault_item(
+            "三井住友銀行",
+            &["https://www.smbc.co.jp".into()]
+        ));
+        assert!(!is_non_service_vault_item(
+            "Amazon",
+            &["https://www.amazon.co.jp".into()]
+        ));
+        assert!(!is_non_service_vault_item(
+            "GitHub",
+            &["https://github.com".into()]
+        ));
+        assert!(!is_non_service_vault_item(
+            "Patreon",
+            &["https://www.patreon.com".into()]
+        ));
+        // Services without HTTP URIs (e.g. mobile-app-only entries) remain candidates unless name is non-service.
+        assert!(!is_non_service_vault_item("東京ガス", &[]));
+        assert!(!is_non_service_vault_item("サンプル電力", &[]));
     }
 }

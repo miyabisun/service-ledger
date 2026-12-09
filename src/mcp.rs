@@ -35,6 +35,12 @@ pub struct Search {
     /// `bank` / `securities` / `credit_card` / `payment` / `insurance` / `utility` / `government` / `shopping` / `dev` / `web` / `other`.
     #[serde(default)]
     pub category: Option<String>,
+    /// `essential` (financial and life infrastructure).
+    #[serde(default)]
+    pub category_group: Option<String>,
+    /// `confirmed` / `suggested` / `unlinked`.
+    #[serde(default)]
+    pub vault_link: Option<String>,
     /// 1..200, default 50.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -109,6 +115,8 @@ impl Ledger {
                 a.address_status.as_deref(),
                 a.change_method.as_deref(),
                 a.category.as_deref(),
+                a.category_group.as_deref(),
+                a.vault_link.as_deref(),
             )?;
             let found = self.state.store.search(&filter)?;
             let total = found.services.len();

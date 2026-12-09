@@ -1,12 +1,14 @@
 <script lang="ts">
   import Icon from "./Icon.svelte";
   import ThemeModal from "./ThemeModal.svelte";
+  import VaultLinksModal from "./VaultLinksModal.svelte";
   import VaultPushModal from "./VaultPushModal.svelte";
   import VaultSyncModal from "./VaultSyncModal.svelte";
 
   let menuOpen = $state(false);
   let themeOpen = $state(false);
   let vaultSyncOpen = $state(false);
+  let vaultLinksOpen = $state(false);
   let vaultPushOpen = $state(false);
   let menuButton = $state<HTMLButtonElement | undefined>();
 
@@ -32,6 +34,16 @@
 
   function closeVaultSync() {
     vaultSyncOpen = false;
+    menuButton?.focus();
+  }
+
+  function openVaultLinks() {
+    menuOpen = false;
+    vaultLinksOpen = true;
+  }
+
+  function closeVaultLinks() {
+    vaultLinksOpen = false;
     menuButton?.focus();
   }
 
@@ -83,6 +95,9 @@
         <button class="menu-item" type="button" onclick={openVaultSync}>
           Vaultwarden 同期
         </button>
+        <button class="menu-item" type="button" onclick={openVaultLinks}>
+          Vaultwarden 紐付け整理
+        </button>
         <button class="menu-item" type="button" onclick={openVaultPush}>
           Vaultwarden へ反映
         </button>
@@ -97,6 +112,18 @@
 
 {#if vaultSyncOpen}
   <VaultSyncModal onclose={closeVaultSync} />
+{/if}
+
+{#if vaultLinksOpen}
+  <VaultLinksModal
+    onclose={closeVaultLinks}
+    onopenSync={() => {
+      vaultSyncOpen = true;
+    }}
+    onopenPush={() => {
+      vaultPushOpen = true;
+    }}
+  />
 {/if}
 
 {#if vaultPushOpen}

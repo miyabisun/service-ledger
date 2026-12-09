@@ -12,10 +12,11 @@ use crate::{
     Error,
     bitwarden::{self, Candidate},
     service::{
-        AddressStatus, Category, ChangeMethod, Fields, Patch, Service, VaultItemSummary, VaultLink,
-        VaultLinkSource, VaultLinkStatus, like_pattern, same_service,
+        AddressStatus, Category, CategoryGroup, ChangeMethod, Fields, Patch, Service,
+        VaultItemSummary, VaultLink, VaultLinkFilter, VaultLinkSource, VaultLinkStatus,
+        like_pattern, same_service,
     },
-    vault_match::{MatchStrength, classify_match},
+    vault_match::{MatchStrength, classify_match, is_non_service_vault_item},
     vaultwarden::{DEFAULT_PUBLIC_URL, VaultItemInput},
 };
 
@@ -62,6 +63,23 @@ pub struct Filter {
     pub address_status: Option<AddressStatus>,
     pub change_method: Option<ChangeMethod>,
     pub category: Option<Category>,
+    pub category_group: Option<CategoryGroup>,
+    pub vault_link: Option<VaultLinkFilter>,
+}
+
+#[derive(Default)]
+pub struct VaultItemsFilter<'a> {
+    pub query: Option<&'a str>,
+    pub unlinked_only: bool,
+    pub exclude_non_services: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct VaultItemsList {
+    pub items: Vec<VaultItemSummary>,
+    pub total_count: usize,
+    pub non_service_count: usize,
+    pub excluded_non_service_count: usize,
 }
 
 #[derive(Serialize)]
@@ -93,6 +111,9 @@ pub struct SyncSummary {
 pub struct VaultCacheStatus {
     pub item_count: usize,
     pub confirmed_link_count: usize,
+    pub suggested_link_count: usize,
+    pub unlinked_service_count: usize,
+    pub unlinked_item_count: usize,
     pub last_synced_at: Option<String>,
 }
 
@@ -202,20 +223,40 @@ impl Store {
             .filter(|q| !q.is_empty())
             .map(like_pattern);
         let method = filter.change_method.map(ChangeMethod::as_str);
+        let vault_link = filter.vault_link.map(VaultLinkFilter::as_str);
         let status = filter.address_status.map(AddressStatus::as_str);
         let category = filter.category.map(Category::as_str);
+        let category_group = filter.category_group.map(CategoryGroup::as_str);
         let matches = "(?1 IS NULL OR name LIKE ?1 ESCAPE '\\' OR website_url LIKE ?1 ESCAPE '\\' \
             OR address_change_url LIKE ?1 ESCAPE '\\' OR source LIKE ?1 ESCAPE '\\' \
-            OR note LIKE ?1 ESCAPE '\\') AND (?2 IS NULL OR change_method = ?2)";
+            OR note LIKE ?1 ESCAPE '\\') \
+            AND (?2 IS NULL OR change_method = ?2) \
+            AND (?3 IS NULL \
+                OR (?3 = 'confirmed' AND EXISTS (SELECT 1 FROM service_vault_links l WHERE l.service_id = services.id AND l.status = 'confirmed')) \
+                OR (?3 = 'suggested' AND EXISTS (SELECT 1 FROM service_vault_links l WHERE l.service_id = services.id AND l.status = 'suggested')) \
+                OR (?3 = 'unlinked' AND NOT EXISTS (SELECT 1 FROM service_vault_links l WHERE l.service_id = services.id AND l.status IN ('confirmed', 'suggested'))))";
+        let group_clause = "AND (?6 IS NULL OR (?6 = 'essential' AND category IN \
+            ('bank', 'securities', 'credit_card', 'payment', 'insurance', 'utility', 'government')))";
         let connection = self.lock();
         let mut services = connection
             .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM services WHERE {matches} \
-                 AND (?3 IS NULL OR address_status = ?3) \
-                 AND (?4 IS NULL OR category = ?4) \
+                 AND (?4 IS NULL OR address_status = ?4) \
+                 AND (?5 IS NULL OR category = ?5) \
+                 {group_clause} \
                  ORDER BY name COLLATE NOCASE, id"
             ))?
-            .query_map(params![pattern, method, status, category], service)?
+            .query_map(
+                params![
+                    pattern,
+                    method,
+                    vault_link,
+                    status,
+                    category,
+                    category_group
+                ],
+                service,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         attach_vault_links(&connection, &self.public_url, &mut services)?;
         let mut counts: BTreeMap<&'static str, i64> = [
@@ -228,9 +269,18 @@ impl Store {
         .collect();
         let mut statement = connection.prepare_cached(&format!(
             "SELECT address_status, count(*) FROM services WHERE {matches} \
-             AND (?3 IS NULL OR category = ?3) GROUP BY address_status"
+             AND (?4 IS NULL OR category = ?4) \
+             AND (?5 IS NULL OR (?5 = 'essential' AND category IN \
+                 ('bank', 'securities', 'credit_card', 'payment', 'insurance', 'utility', 'government'))) \
+             GROUP BY address_status"
         ))?;
-        let mut rows = statement.query(params![pattern, method, category])?;
+        let mut rows = statement.query(params![
+            pattern,
+            method,
+            vault_link,
+            category,
+            category_group
+        ])?;
         while let Some(row) = rows.next()? {
             let status = AddressStatus::parse(&row.get::<_, String>(0)?).unwrap_or_default();
             counts.insert(status.as_str(), row.get(1)?);
@@ -239,9 +289,9 @@ impl Store {
             Category::ALL.into_iter().map(|c| (c.as_str(), 0)).collect();
         let mut cat_statement = connection.prepare_cached(&format!(
             "SELECT category, count(*) FROM services WHERE {matches} \
-             AND (?3 IS NULL OR address_status = ?3) GROUP BY category"
+             AND (?4 IS NULL OR address_status = ?4) GROUP BY category"
         ))?;
-        let mut cat_rows = cat_statement.query(params![pattern, method, status])?;
+        let mut cat_rows = cat_statement.query(params![pattern, method, vault_link, status])?;
         while let Some(row) = cat_rows.next()? {
             let cat = Category::parse(&row.get::<_, String>(0)?).unwrap_or_default();
             category_counts.insert(cat.as_str(), row.get(1)?);
@@ -432,6 +482,29 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let suggested_links: i64 = connection.query_row(
+            "SELECT count(*) FROM service_vault_links WHERE status = 'suggested'",
+            [],
+            |r| r.get(0),
+        )?;
+        let unlinked_services: i64 = connection.query_row(
+            "SELECT count(*) FROM services s
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM service_vault_links l
+                 WHERE l.service_id = s.id AND l.status IN ('confirmed', 'suggested')
+             )",
+            [],
+            |r| r.get(0),
+        )?;
+        let unlinked_items: i64 = connection.query_row(
+            "SELECT count(*) FROM vault_items v
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM service_vault_links l
+                 WHERE l.cipher_id = v.cipher_id AND l.status = 'confirmed'
+             )",
+            [],
+            |r| r.get(0),
+        )?;
         let last_synced_at: Option<String> = connection
             .query_row(
                 "SELECT last_synced_at FROM vault_sync_state WHERE id = 1",
@@ -443,6 +516,9 @@ impl Store {
         Ok(VaultCacheStatus {
             item_count: usize::try_from(count).unwrap_or(0),
             confirmed_link_count: usize::try_from(confirmed_links).unwrap_or(0),
+            suggested_link_count: usize::try_from(suggested_links).unwrap_or(0),
+            unlinked_service_count: usize::try_from(unlinked_services).unwrap_or(0),
+            unlinked_item_count: usize::try_from(unlinked_items).unwrap_or(0),
             last_synced_at,
         })
     }
@@ -507,32 +583,69 @@ impl Store {
     }
 
     pub fn list_vault_items(&self, query: Option<&str>) -> Result<Vec<VaultItemSummary>, Error> {
-        let pattern = query
+        Ok(self
+            .list_vault_items_filtered(&VaultItemsFilter {
+                query,
+                unlinked_only: false,
+                exclude_non_services: false,
+            })?
+            .items)
+    }
+
+    pub fn list_vault_items_filtered(
+        &self,
+        filter: &VaultItemsFilter<'_>,
+    ) -> Result<VaultItemsList, Error> {
+        let pattern = filter
+            .query
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(like_pattern);
+        let unlinked_flag = i64::from(filter.unlinked_only);
         let connection = self.lock();
         let mut stmt = connection.prepare_cached(
             "SELECT cipher_id, name, uris_json FROM vault_items
              WHERE (?1 IS NULL OR name LIKE ?1 ESCAPE '\\' OR uris_json LIKE ?1 ESCAPE '\\')
+               AND (?2 = 0 OR NOT EXISTS (
+                   SELECT 1 FROM service_vault_links l
+                   WHERE l.cipher_id = vault_items.cipher_id AND l.status = 'confirmed'
+               ))
              ORDER BY name COLLATE NOCASE, cipher_id",
         )?;
         let rows = stmt
-            .query_map(params![pattern], |row| {
+            .query_map(params![pattern, unlinked_flag], |row| {
                 let cipher_id: String = row.get(0)?;
                 let name: String = row.get(1)?;
                 let uris_json: String = row.get(2)?;
                 let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
                 let url = format!("{}/#/vault?itemId={cipher_id}", self.public_url);
+                let is_non_service = is_non_service_vault_item(&name, &uris);
                 Ok(VaultItemSummary {
                     cipher_id,
                     name,
                     uris,
                     url,
+                    is_non_service,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let total_count = rows.len();
+        let non_service_count = rows.iter().filter(|item| item.is_non_service).count();
+        let (items, excluded_non_service_count) = if filter.exclude_non_services {
+            let kept = rows
+                .into_iter()
+                .filter(|item| !item.is_non_service)
+                .collect();
+            (kept, non_service_count)
+        } else {
+            (rows, 0)
+        };
+        Ok(VaultItemsList {
+            items,
+            total_count,
+            non_service_count,
+            excluded_non_service_count,
+        })
     }
 
     /// Confirm a suggested link or manually link a cached Vaultwarden item to a service.

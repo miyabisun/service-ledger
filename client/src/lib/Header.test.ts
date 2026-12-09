@@ -181,4 +181,40 @@ describe("Header menu and theme flow", () => {
     ).toBeNull();
     expect(document.activeElement).toBe(hamburger);
   });
+
+  it("Vaultwarden 紐付け整理 opens the links modal and returns focus on Escape", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            configured: true,
+            public_url: "https://vault.sis.jp",
+            item_count: 0,
+            confirmed_link_count: 0,
+            suggested_link_count: 0,
+            unlinked_service_count: 0,
+            unlinked_item_count: 0,
+            last_synced_at: null,
+          }),
+          { status: 200 },
+        ),
+      ),
+    );
+    render(Header);
+    const hamburger = screen.getByRole("button", { name: "メニュー" });
+    await fireEvent.click(hamburger);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Vaultwarden 紐付け整理" }),
+    );
+
+    expect(
+      screen.getByRole("dialog", { name: "Vaultwarden 紐付け整理" }),
+    ).toBeTruthy();
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: "Vaultwarden 紐付け整理" }),
+    ).toBeNull();
+    expect(document.activeElement).toBe(hamburger);
+  });
 });

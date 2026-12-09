@@ -17,6 +17,14 @@ export interface VaultItemSummary {
   name: string;
   uris: string[];
   url: string;
+  is_non_service?: boolean;
+}
+
+export interface VaultItemsResponse {
+  items: VaultItemSummary[];
+  total_count?: number;
+  non_service_count?: number;
+  excluded_non_service_count?: number;
 }
 
 export interface VaultStatus {
@@ -24,8 +32,14 @@ export interface VaultStatus {
   public_url: string;
   item_count: number;
   confirmed_link_count: number;
+  suggested_link_count?: number;
+  unlinked_service_count?: number;
+  unlinked_item_count?: number;
   last_synced_at: string | null;
 }
+
+export type VaultLinkFilter = "confirmed" | "suggested" | "unlinked";
+export type CategoryGroup = "essential";
 
 export interface VaultSyncResult {
   items: number;
@@ -147,7 +161,13 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export function fetchServices(
-  params: { q: string; status: string; category?: string },
+  params: {
+    q: string;
+    status: string;
+    category?: string;
+    categoryGroup?: CategoryGroup | "";
+    vaultLink?: VaultLinkFilter | "";
+  },
   signal?: AbortSignal,
 ): Promise<ServiceList> {
   const search = new URLSearchParams();
@@ -159,6 +179,12 @@ export function fetchServices(
   }
   if (params.category) {
     search.set("category", params.category);
+  }
+  if (params.categoryGroup) {
+    search.set("category_group", params.categoryGroup);
+  }
+  if (params.vaultLink) {
+    search.set("vault_link", params.vaultLink);
   }
   const query = search.toString();
   return request(`/api/services${query ? `?${query}` : ""}`, { signal });
@@ -224,13 +250,29 @@ export function applyVaultPush(
   });
 }
 
+export interface FetchVaultItemsOptions {
+  q?: string;
+  unlinkedOnly?: boolean;
+  excludeNonServices?: boolean;
+}
+
 export function fetchVaultItems(
-  q?: string,
+  queryOrOptions?: string | FetchVaultItemsOptions,
   signal?: AbortSignal,
-): Promise<{ items: VaultItemSummary[] }> {
+): Promise<VaultItemsResponse> {
+  const opts: FetchVaultItemsOptions =
+    typeof queryOrOptions === "string"
+      ? { q: queryOrOptions }
+      : (queryOrOptions ?? {});
   const search = new URLSearchParams();
-  if (q && q.trim()) {
-    search.set("q", q.trim());
+  if (opts.q && opts.q.trim()) {
+    search.set("q", opts.q.trim());
+  }
+  if (opts.unlinkedOnly) {
+    search.set("unlinked_only", "true");
+  }
+  if (opts.excludeNonServices) {
+    search.set("exclude_non_services", "true");
   }
   const query = search.toString();
   return request(`/api/vaultwarden/items${query ? `?${query}` : ""}`, {

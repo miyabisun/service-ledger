@@ -2099,3 +2099,387 @@ async fn vaultwarden_push_skip_other_and_preserve_existing_folder_match_preview_
         preview_overwrite["folders_to_create"]
     );
 }
+
+#[tokio::test]
+async fn vaultwarden_link_triage_filters_and_updates_push_coverage() {
+    let mock = MockVwState::new(KdfConfig::Pbkdf2Sha256 { iterations: 1000 });
+    *mock.sync_ciphers.lock().unwrap() = vec![
+        // 1. Confirmed auto-match by domain
+        json!({
+            "id": "triage-confirmed-1",
+            "type": 1,
+            "name": enc("confirmed-bank"),
+            "login": {"uris": [{"uri": enc("https://confirmed.bank.example.jp/login")}]},
+            "deletedDate": null
+        }),
+        // 2. Suggested match for 株式会社サンプル電力
+        json!({
+            "id": "triage-suggested-1",
+            "type": 1,
+            "name": enc("サンプル電力"),
+            "login": {"uris": []},
+            "deletedDate": null
+        }),
+        // 3. Suggested match for テストガス株式会社 (to be rejected)
+        json!({
+            "id": "triage-suggested-2",
+            "type": 1,
+            "name": enc("テストガス"),
+            "login": {"uris": []},
+            "deletedDate": null
+        }),
+        // 4. Unlinked major web service (for manual link)
+        json!({
+            "id": "triage-unlinked-web-1",
+            "type": 1,
+            "name": enc("Mizuho Direct Portal"),
+            "login": {
+                "username": enc("secret-login-user"),
+                "password": enc("secret-login-pass"),
+                "uris": [{"uri": enc("https://direct.example-bank.co.jp/auth?secret=no")}]
+            },
+            "deletedDate": null
+        }),
+        // 5. Unlinked non-service: local IP
+        json!({
+            "id": "triage-nonservice-ip",
+            "type": 1,
+            "name": enc("Home Router"),
+            "login": {"uris": [{"uri": enc("http://192.168.1.1/admin")}]},
+            "deletedDate": null
+        }),
+        // 6. Unlinked non-service: dev token
+        json!({
+            "id": "triage-nonservice-token",
+            "type": 1,
+            "name": enc("GitHub Personal Access Token"),
+            "login": {"uris": [{"uri": enc("https://github.com/settings/tokens")}]},
+            "deletedDate": null
+        }),
+    ];
+    let vw_url = start_mock_vw(mock.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(
+        Some(vw_url),
+        Some("https://vault.example.test".into()),
+        Some(mock.expected_client_id.clone()),
+        Some(mock.expected_client_secret.clone()),
+    );
+    let store =
+        Store::open_with_public_url(&dir.path().join("triage.db"), &config.public_url).unwrap();
+    let router = app_with_vaultwarden(store, config);
+
+    // Register services across categories
+    let (_, svc_confirmed) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "確定済み銀行",
+            "website_url": "https://confirmed.bank.example.jp",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_ne!(svc_confirmed["id"], Value::Null, "confirmed created");
+
+    let (_, svc_power) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "株式会社サンプル電力",
+            "category": "utility",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let power_id = svc_power["id"].as_i64().unwrap();
+
+    let (_, svc_gas) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "テストガス株式会社",
+            "category": "utility",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let gas_id = svc_gas["id"].as_i64().unwrap();
+
+    let (_, svc_unlinked_bank) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "未リンク銀行",
+            "category": "bank",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    let unlinked_bank_id = svc_unlinked_bank["id"].as_i64().unwrap();
+
+    let (_, svc_unlinked_shop) = send(
+        &router,
+        "POST",
+        "/api/services",
+        Some(json!({
+            "name": "未リンクショップ",
+            "category": "shopping",
+            "source": "fixture"
+        })),
+    )
+    .await;
+    assert_ne!(svc_unlinked_shop["id"], Value::Null, "shop created");
+
+    // Sync Vaultwarden items
+    let (s, sync_res) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/sync",
+        Some(json!({"master_password": mock.password})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{sync_res}");
+
+    // Verify initial status counts
+    let (s, status) = send(&router, "GET", "/api/vaultwarden/status", None).await;
+    assert_eq!(s, StatusCode::OK, "{status}");
+    assert_eq!(status["item_count"], 6, "6 vault items cached");
+    assert_eq!(status["confirmed_link_count"], 1, "1 confirmed cipher");
+    assert_eq!(status["suggested_link_count"], 2, "2 suggested links");
+    assert_eq!(status["unlinked_service_count"], 2, "2 unlinked services");
+    assert_eq!(status["unlinked_item_count"], 5, "5 unconfirmed items");
+
+    // Verify GET /api/services filters
+    let (s, suggested) = send(&router, "GET", "/api/services?vault_link=suggested", None).await;
+    assert_eq!(s, StatusCode::OK, "{suggested}");
+    assert_eq!(
+        suggested["services"].as_array().unwrap().len(),
+        2,
+        "2 suggested services"
+    );
+
+    let (s, unlinked_all) = send(&router, "GET", "/api/services?vault_link=unlinked", None).await;
+    assert_eq!(s, StatusCode::OK, "{unlinked_all}");
+    assert_eq!(
+        unlinked_all["services"].as_array().unwrap().len(),
+        2,
+        "2 unlinked services total"
+    );
+
+    let (s, unlinked_essential) = send(
+        &router,
+        "GET",
+        "/api/services?vault_link=unlinked&category_group=essential",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{unlinked_essential}");
+    let ess_svcs = unlinked_essential["services"].as_array().unwrap();
+    assert_eq!(ess_svcs.len(), 1, "only bank is essential among unlinked");
+    assert_eq!(ess_svcs[0]["name"], "未リンク銀行");
+    // category_counts stays ungrouped so dropdown counts remain accurate.
+    assert_eq!(
+        unlinked_essential["category_counts"]["shopping"], 1,
+        "shopping count preserved"
+    );
+
+    // Invalid filter values return 400
+    let (s, _) = send(&router, "GET", "/api/services?vault_link=bogus", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "invalid vault_link rejected");
+    let (s, _) = send(&router, "GET", "/api/services?category_group=bogus", None).await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "invalid category_group rejected"
+    );
+
+    // Verify GET /api/vaultwarden/items unlinked_only & exclude_non_services
+    let (s, items_filtered) = send(
+        &router,
+        "GET",
+        "/api/vaultwarden/items?unlinked_only=true&exclude_non_services=true",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{items_filtered}");
+    assert_eq!(
+        items_filtered["total_count"], 5,
+        "5 unconfirmed items total"
+    );
+    assert_eq!(
+        items_filtered["non_service_count"], 2,
+        "2 non-service items detected"
+    );
+    assert_eq!(
+        items_filtered["excluded_non_service_count"], 2,
+        "2 non-service items excluded"
+    );
+    let kept_ids: Vec<&str> = items_filtered["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["cipher_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept_ids.len(), 3, "3 web/service items kept");
+    assert!(
+        !kept_ids.contains(&"triage-nonservice-ip")
+            && !kept_ids.contains(&"triage-nonservice-token")
+            && !kept_ids.contains(&"triage-confirmed-1"),
+        "local IP, dev token, and already confirmed item excluded: {kept_ids:?}"
+    );
+    // Secret check
+    let filtered_text = items_filtered.to_string();
+    assert!(!filtered_text.contains("secret-login-pass"), "no password");
+    assert!(!filtered_text.contains("secret-login-user"), "no username");
+    assert!(!filtered_text.contains("secret=no"), "no URI query");
+
+    let (s, items_all_unlinked) = send(
+        &router,
+        "GET",
+        "/api/vaultwarden/items?unlinked_only=true&exclude_non_services=false",
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{items_all_unlinked}");
+    assert_eq!(
+        items_all_unlinked["items"].as_array().unwrap().len(),
+        5,
+        "all 5 unlinked shown"
+    );
+    assert_eq!(
+        items_all_unlinked["excluded_non_service_count"], 0,
+        "0 excluded when toggle off"
+    );
+
+    // 1. Confirm suggested link for サンプル電力 and reject テストガス
+    let (s, _) = send(
+        &router,
+        "PUT",
+        &format!("/api/services/{power_id}/vault-links/triage-suggested-1"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "confirm suggested power");
+
+    let (s, _) = send(
+        &router,
+        "DELETE",
+        &format!("/api/services/{gas_id}/vault-links/triage-suggested-2"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "reject suggested gas");
+
+    let (s, status_after_review) = send(&router, "GET", "/api/vaultwarden/status", None).await;
+    assert_eq!(s, StatusCode::OK, "{status_after_review}");
+    assert_eq!(
+        status_after_review["confirmed_link_count"], 2,
+        "confirmed count rose to 2"
+    );
+    assert_eq!(
+        status_after_review["suggested_link_count"], 0,
+        "all suggestions resolved"
+    );
+    assert_eq!(
+        status_after_review["unlinked_service_count"], 3,
+        "rejected gas moved to unlinked services"
+    );
+
+    // 2. Manual link unlinked bank -> triage-unlinked-web-1, verify push preview sees 3 confirmed links!
+    let (s, _) = send(
+        &router,
+        "PUT",
+        &format!("/api/services/{unlinked_bank_id}/vault-links/triage-unlinked-web-1"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "manual link bank");
+
+    let (s, status_after_manual) = send(&router, "GET", "/api/vaultwarden/status", None).await;
+    assert_eq!(s, StatusCode::OK, "{status_after_manual}");
+    assert_eq!(
+        status_after_manual["confirmed_link_count"], 3,
+        "confirmed count rose to 3"
+    );
+
+    let (s, preview_linked) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{preview_linked}");
+    let preview_ids: Vec<&str> = preview_linked["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["cipher_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        preview_ids.len(),
+        3,
+        "push preview includes all 3 confirmed links"
+    );
+    assert!(
+        preview_ids.contains(&"triage-suggested-1"),
+        "confirmed suggestion in preview"
+    );
+    assert!(
+        preview_ids.contains(&"triage-unlinked-web-1"),
+        "manual link in preview"
+    );
+
+    // 3. Pair operation: unlink the manually linked bank -> confirmed count and preview drop back to 2!
+    let (s, _) = send(
+        &router,
+        "DELETE",
+        &format!("/api/services/{unlinked_bank_id}/vault-links/triage-unlinked-web-1"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "unlink bank");
+
+    let (s, status_after_unlink) = send(&router, "GET", "/api/vaultwarden/status", None).await;
+    assert_eq!(s, StatusCode::OK, "{status_after_unlink}");
+    assert_eq!(
+        status_after_unlink["confirmed_link_count"], 2,
+        "confirmed count dropped back to 2"
+    );
+
+    let (s, preview_unlinked) = send(
+        &router,
+        "POST",
+        "/api/vaultwarden/push/preview",
+        Some(json!({
+            "master_password": mock.password,
+            "update_name": true,
+            "update_folder": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{preview_unlinked}");
+    let preview_ids_after: Vec<&str> = preview_unlinked["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["cipher_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        preview_ids_after.len(),
+        2,
+        "unlinked cipher removed from push preview"
+    );
+    assert!(!preview_ids_after.contains(&"triage-unlinked-web-1"));
+}

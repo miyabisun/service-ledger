@@ -163,6 +163,79 @@ impl Category {
     }
 }
 
+/// Curated category group filters for prioritizing high-impact services.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CategoryGroup {
+    /// Financial and life infrastructure (銀行・証券・クレジットカード・決済・保険・光熱・通信・行政).
+    Essential,
+}
+
+impl CategoryGroup {
+    pub const ESSENTIAL_CATEGORIES: [Category; 7] = [
+        Category::Bank,
+        Category::Securities,
+        Category::CreditCard,
+        Category::Payment,
+        Category::Insurance,
+        Category::Utility,
+        Category::Government,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Essential => "essential",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "essential" => Some(Self::Essential),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn categories(self) -> &'static [Category] {
+        match self {
+            Self::Essential => &Self::ESSENTIAL_CATEGORIES,
+        }
+    }
+}
+
+/// Filter services by their Vaultwarden link state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultLinkFilter {
+    /// At least one confirmed link.
+    Confirmed,
+    /// At least one suggested link awaiting review.
+    Suggested,
+    /// Neither confirmed nor suggested links.
+    Unlinked,
+}
+
+impl VaultLinkFilter {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Suggested => "suggested",
+            Self::Unlinked => "unlinked",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "confirmed" => Some(Self::Confirmed),
+            "suggested" => Some(Self::Suggested),
+            "unlinked" => Some(Self::Unlinked),
+            _ => None,
+        }
+    }
+}
+
 /// Editable fields of one service after validation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fields {
@@ -246,6 +319,7 @@ pub struct VaultItemSummary {
     pub name: String,
     pub uris: Vec<String>,
     pub url: String,
+    pub is_non_service: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -780,6 +854,17 @@ mod tests {
         assert_eq!(AddressStatus::parse("Old"), None);
         assert_eq!(Category::parse("Bank"), None);
         assert_eq!(Category::parse("crypto"), None);
+        assert_eq!(
+            CategoryGroup::parse("essential"),
+            Some(CategoryGroup::Essential)
+        );
+        assert_eq!(CategoryGroup::Essential.as_str(), "essential");
+        assert_eq!(CategoryGroup::Essential.categories().len(), 7);
+        assert_eq!(CategoryGroup::parse("all"), None);
+        for s in ["confirmed", "suggested", "unlinked"] {
+            assert_eq!(VaultLinkFilter::parse(s).unwrap().as_str(), s);
+        }
+        assert_eq!(VaultLinkFilter::parse("rejected"), None);
 
         let mut labels = std::collections::HashSet::new();
         for cat in Category::ALL {

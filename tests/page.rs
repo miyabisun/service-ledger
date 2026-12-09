@@ -81,6 +81,10 @@ const TESTS: &[Test] = &[
         "vaultwarden push: preview, exclusion, partial failure, empty and error states fit in both themes",
         vaultwarden_push_modal_flow
     ),
+    test!(
+        "vaultwarden links: triage suggested, unlinked services, unlinked vault items and push coverage",
+        vaultwarden_links_modal_flow
+    ),
 ];
 
 /// The page's background in each theme.
@@ -1588,6 +1592,483 @@ async fn vaultwarden_push_modal_flow(page: Arc<Page>, shared: Arc<Ledger>) {
 
     check_push_preview_viewports(&page, &base, shot_dir.as_deref()).await;
     check_push_apply_and_escape(&page, &base, &mock_vw, shot_dir.as_deref()).await;
+
+    let _ = server.kill();
+    let _ = server.wait();
+}
+
+async fn open_links_modal(page: &Page, base: &str) {
+    page.open(&format!("{base}/")).await;
+    click(
+        page,
+        "menu button",
+        "document.querySelector('button[aria-label=\"メニュー\"]')",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "Vaultwarden 紐付け整理",
+        "[...document.querySelectorAll('nav button')].find((b) => b.textContent.trim() === 'Vaultwarden 紐付け整理')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "links modal open",
+        "return !!document.querySelector('[role=dialog][aria-label=\"Vaultwarden 紐付け整理\"]');",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn seed_triage_dataset(base: &str) {
+    let http = reqwest::Client::new();
+    let services = [
+        json!({
+            "name": "確定済み銀行",
+            "website_url": "https://confirmed-triage-bank.example",
+            "address_status": "changed",
+            "category": "bank",
+            "source": "fixture"
+        }),
+        json!({
+            "name": "株式会社サンプル電力",
+            "address_status": "old",
+            "category": "utility",
+            "source": "fixture"
+        }),
+        json!({
+            "name": "テストガス株式会社",
+            "address_status": "unknown",
+            "category": "utility",
+            "source": "fixture"
+        }),
+        json!({
+            "name": "未リンク銀行",
+            "website_url": "https://unlinked-bank.example",
+            "address_status": "old",
+            "category": "bank",
+            "source": "fixture"
+        }),
+        json!({
+            "name": "未リンクショップ",
+            "website_url": "https://unlinked-shop.example",
+            "address_status": "unknown",
+            "category": "shopping",
+            "source": "fixture"
+        }),
+    ];
+    for body in services {
+        let resp = http
+            .post(format!("{base}/api/services"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201, "create triage service");
+    }
+    let sync = http
+        .post(format!("{base}/api/vaultwarden/sync"))
+        .json(&json!({"master_password": "page-pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status().as_u16(), 200, "triage initial sync");
+}
+
+async fn check_triage_unsynced_screenshots(
+    page: &Page,
+    base: &str,
+    shot_dir: Option<&std::path::Path>,
+) {
+    for (theme, width, height) in [("light", 375, 812), ("dark", 375, 812), ("light", 320, 640)] {
+        let label = format!("{theme}-{width}x{height}");
+        page.look(theme, width, height).await;
+        open_links_modal(page, base).await;
+        page.until(
+            &format!("unsynced notice ({label})"),
+            "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+             return text.includes('まだ同期されていません') && text.includes('Vaultwarden 同期');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("links-unsynced-{label}")).await;
+        if let Some(dir) = shot_dir {
+            page.screenshot(&dir.join(format!("links-unsynced-{label}.png")))
+                .await;
+        }
+    }
+}
+
+async fn check_triage_viewports_and_tabs(
+    page: &Page,
+    base: &str,
+    shot_dir: Option<&std::path::Path>,
+) {
+    for (theme, width, height) in [
+        ("light", 1440, 900),
+        ("dark", 1440, 900),
+        ("light", 375, 812),
+        ("dark", 375, 812),
+        ("light", 320, 640),
+        ("dark", 320, 640),
+    ] {
+        let label = format!("{theme}-{width}x{height}");
+        page.look(theme, width, height).await;
+        open_links_modal(page, base).await;
+
+        // Tab 1: Suggested links
+        page.until(
+            &format!("suggested links rendered ({label})"),
+            "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+             return text.includes('株式会社サンプル電力') && text.includes('テストガス株式会社');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("links-suggested-{label}")).await;
+        if let Some(dir) = shot_dir {
+            page.screenshot(&dir.join(format!("links-suggested-{label}.png")))
+                .await;
+        }
+
+        // Tab 2: Unlinked services
+        click(
+            page,
+            "unlinked services tab",
+            "document.querySelector('#tab-unlinked-services')",
+            Value::Null,
+        )
+        .await;
+        page.until(
+            &format!("unlinked services rendered ({label})"),
+            "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+             return text.includes('未リンク銀行') && text.includes('未リンクショップ');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("links-unlinked-services-{label}")).await;
+        if let Some(dir) = shot_dir {
+            page.screenshot(&dir.join(format!("links-unlinked-services-{label}.png")))
+                .await;
+        }
+
+        // Tab 3: Unlinked Vault items (non-service items excluded by default)
+        click(
+            page,
+            "unlinked vault tab",
+            "document.querySelector('#tab-unlinked-vault')",
+            Value::Null,
+        )
+        .await;
+        page.until(
+            &format!("unlinked vault items rendered ({label})"),
+            "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+             return text.includes('Mizuho Direct Portal') \
+               && text.includes('除外 2 件') \
+               && !text.includes('Home Router') \
+               && !text.includes('GitHub Personal Access Token');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("links-unlinked-vault-{label}")).await;
+        if let Some(dir) = shot_dir {
+            page.screenshot(&dir.join(format!("links-unlinked-vault-{label}.png")))
+                .await;
+        }
+    }
+}
+
+async fn check_triage_unlinked_service_linking(page: &Page, shot_dir: Option<&std::path::Path>) {
+    // Filter unlinked services by 金融・生活インフラ, open inline picker, link & unlink pair op
+    page.until(
+        "unlinked services loaded",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('未リンク銀行');",
+        Value::Null,
+    )
+    .await;
+    page.js(
+        "const sel = document.querySelector('#triage-unlinked-cat'); \
+         sel.value = 'group:essential'; \
+         sel.dispatchEvent(new Event('change', { bubbles: true }));",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "essential filter leaves only 未リンク銀行",
+        "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+         return text.includes('未リンク銀行') && !text.includes('未リンクショップ');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "expand inline vault picker",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === '紐付け先を選ぶ')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "inline vault picker lists Mizuho Direct Portal",
+        "return document.querySelector('.inline-picker')?.textContent.includes('Mizuho Direct Portal');",
+        Value::Null,
+    )
+    .await;
+    assert_modal_fits(page, 1440, "links-picker-light-1440").await;
+    if let Some(dir) = shot_dir {
+        page.screenshot(&dir.join("links-picker-light-1440x900.png"))
+            .await;
+    }
+
+    // Link, then unlink (pair op), then re-link for push preview verification
+    click(
+        page,
+        "link Mizuho Direct Portal",
+        "[...document.querySelectorAll('.picker-row')].find((r) => r.textContent.includes('Mizuho Direct Portal'))?.querySelector('button')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "manual link confirmed on row",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('確定リンク 2 件') \
+           && document.querySelector('[role=dialog]')?.textContent.includes('紐付け済み');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "unlink manual link",
+        "[...document.querySelectorAll('.item-actions button')].find((b) => b.textContent.trim() === '解除')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "unlink restored count to 1",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('確定リンク 1 件');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "re-open inline vault picker",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === '紐付け先を選ぶ')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "picker ready again",
+        "return document.querySelector('.inline-picker')?.textContent.includes('Mizuho Direct Portal');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "re-link Mizuho Direct Portal",
+        "[...document.querySelectorAll('.picker-row')].find((r) => r.textContent.includes('Mizuho Direct Portal'))?.querySelector('button')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "manual link confirmed again",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('確定リンク 2 件');",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn check_triage_suggested_resolution_and_push(
+    page: &Page,
+    shot_dir: Option<&std::path::Path>,
+) {
+    // Switch back to Suggested tab: confirm サンプル電力 and reject テストガス -> empty state
+    click(
+        page,
+        "suggested tab",
+        "document.querySelector('#tab-suggested')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "suggested list shown again",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('株式会社サンプル電力');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "confirm power suggestion",
+        "[...document.querySelectorAll('.item-card')].find((c) => c.textContent.includes('株式会社サンプル電力'))?.querySelectorAll('.item-actions button')[0]",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "confirmed count updated to 3",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('確定リンク 3 件');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "reject gas suggestion",
+        "[...document.querySelectorAll('.item-card')].find((c) => c.textContent.includes('テストガス株式会社'))?.querySelectorAll('.item-actions button')[1]",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "empty suggested state shown",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('推論候補のリンクはありません。');",
+        Value::Null,
+    )
+    .await;
+    if let Some(dir) = shot_dir {
+        page.screenshot(&dir.join("links-empty-light-1440x900.png"))
+            .await;
+        page.look("dark", 375, 812).await;
+        assert_modal_fits(page, 375, "links-empty-dark-375").await;
+        page.screenshot(&dir.join("links-empty-dark-375x812.png"))
+            .await;
+        page.look("light", 1440, 900).await;
+    }
+
+    // Proceed directly to Vaultwarden push modal -> verify confirmed_link_count=3 and preview targets
+    click(
+        page,
+        "proceed to Vaultwarden push",
+        "[...document.querySelectorAll('[role=dialog] button')].find((b) => b.textContent.trim() === 'Vaultwarden へ反映')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "push modal opened with confirmed_link_count 3",
+        "const d = document.querySelector('[role=dialog][aria-label=\"Vaultwarden へ反映\"]'); \
+         return !!d && d.textContent.includes('確定リンク 3 件');",
+        Value::Null,
+    )
+    .await;
+    enter_push_password_and_preview(page, "page-pw").await;
+    page.until(
+        "push preview includes newly confirmed suggestion and manual link",
+        "const text = document.querySelector('[role=dialog]')?.textContent ?? ''; \
+         return text.includes('株式会社サンプル電力') && text.includes('未リンク銀行');",
+        Value::Null,
+    )
+    .await;
+
+    // Escape closes modal and returns focus to menu button
+    page.key("Escape").await;
+    page.until(
+        "modal closed and focus returned to menu",
+        "return !document.querySelector('[role=dialog]') \
+         && document.activeElement?.getAttribute('aria-label') === 'メニュー';",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn check_triage_interactions_and_push_coverage(
+    page: &Page,
+    base: &str,
+    shot_dir: Option<&std::path::Path>,
+) {
+    page.look("light", 1440, 900).await;
+    open_links_modal(page, base).await;
+    page.until(
+        "suggested tab ready",
+        "return document.querySelector('[role=dialog]')?.textContent.includes('株式会社サンプル電力');",
+        Value::Null,
+    )
+    .await;
+
+    // Keyboard tab navigation & visible focus ring
+    page.js(
+        "document.querySelector('#tab-suggested').focus();",
+        Value::Null,
+    )
+    .await;
+    page.key("ArrowRight").await;
+    page.until(
+        "ArrowRight moved focus to unlinked-services tab with solid ring",
+        "const at = document.activeElement; \
+         return at?.id === 'tab-unlinked-services' \
+           && at.getAttribute('aria-selected') === 'true' \
+           && getComputedStyle(at).outlineStyle === 'solid';",
+        Value::Null,
+    )
+    .await;
+
+    check_triage_unlinked_service_linking(page, shot_dir).await;
+    check_triage_suggested_resolution_and_push(page, shot_dir).await;
+}
+
+/// Real-browser E2E for Vaultwarden link triage modal: unsynced state, suggested 1-click confirm/reject,
+/// unlinked services essential filter + manual link/unlink, unlinked Vault non-service filtering,
+/// empty state, keyboard focus, light/dark 320/375/1440px, and immediate push coverage update.
+async fn vaultwarden_links_modal_flow(page: Arc<Page>, _shared: Arc<Ledger>) {
+    let shot_dir = std::env::var_os("CAPTURE_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+    let mock_vw = PageMockVw::new();
+    *mock_vw.ciphers.lock().unwrap() = vec![
+        json!({
+            "id": "triage-vw-confirmed-1",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("confirmed-triage-bank.example"),
+            "login": {"uris": [{"uri": PageMockVw::enc("https://confirmed-triage-bank.example/login")}]},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "triage-vw-suggested-power",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("サンプル電力"),
+            "login": {"uris": []},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "triage-vw-suggested-gas",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("テストガス"),
+            "login": {"uris": []},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "triage-vw-unlinked-bank",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("Mizuho Direct Portal"),
+            "login": {"uris": [{"uri": PageMockVw::enc("https://direct.example-bank.co.jp")}]},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "triage-vw-nonservice-ip",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("Home Router"),
+            "login": {"uris": [{"uri": PageMockVw::enc("http://192.168.1.1")}]},
+            "deletedDate": null
+        }),
+        json!({
+            "id": "triage-vw-nonservice-token",
+            "type": 1,
+            "folderId": null,
+            "organizationId": null,
+            "name": PageMockVw::enc("GitHub Personal Access Token"),
+            "login": {"uris": [{"uri": PageMockVw::enc("https://github.com/settings/tokens")}]},
+            "deletedDate": null
+        }),
+    ];
+    let vw_url = mock_vw.start().await;
+    let data = tempfile::tempdir().unwrap();
+    let (mut server, base) = start_push_page_server(&data, &vw_url).await;
+
+    check_triage_unsynced_screenshots(&page, &base, shot_dir.as_deref()).await;
+    seed_triage_dataset(&base).await;
+    check_triage_viewports_and_tabs(&page, &base, shot_dir.as_deref()).await;
+    check_triage_interactions_and_push_coverage(&page, &base, shot_dir.as_deref()).await;
 
     let _ = server.kill();
     let _ = server.wait();

@@ -98,6 +98,8 @@ pub fn key_spec(key: &str) -> Option<KeySpec> {
         "Escape" => ("Escape", "Escape", 27, "rawKeyDown", ""),
         "Tab" => ("Tab", "Tab", 9, "rawKeyDown", ""),
         "Enter" => ("Enter", "Enter", 13, "keyDown", "\r"),
+        "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37, "rawKeyDown", ""),
+        "ArrowRight" => ("ArrowRight", "ArrowRight", 39, "rawKeyDown", ""),
         _ => return None,
     };
     Some(KeySpec {
