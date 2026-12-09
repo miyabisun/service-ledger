@@ -6,11 +6,13 @@
   let {
     title,
     wide = false,
+    scrollKey,
     onclose,
     children,
   }: {
     title: string;
     wide?: boolean;
+    scrollKey?: unknown;
     onclose: () => void;
     children: Snippet;
   } = $props();
@@ -20,6 +22,13 @@
   $effect(() => {
     const autofocus = dialog?.querySelector<HTMLElement>("[data-autofocus]");
     (autofocus ?? dialog)?.focus();
+  });
+
+  $effect(() => {
+    void scrollKey;
+    if (dialog) {
+      dialog.scrollTop = 0;
+    }
   });
 
   function onkeydown(event: KeyboardEvent) {

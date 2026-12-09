@@ -29,8 +29,9 @@ use crate::{
     db::VaultPushTarget,
     service::origin_of,
     vaultwarden_push::{
-        PlanPushError, PreparedPush, RawSyncPayload, VaultPushApplyResponse, VaultPushFailure,
-        VaultPushOptions, VaultPushPreviewResponse, build_cipher_update_payload, plan_push,
+        PlanPushError, PreparedCipherUpdate, PreparedPush, RawSyncPayload, VaultPushApplyResponse,
+        VaultPushFailure, VaultPushOptions, VaultPushPreviewResponse, build_cipher_update_payload,
+        plan_push, should_abort_push_after_cipher_error, should_abort_push_after_folder_error,
     },
 };
 
@@ -948,101 +949,195 @@ impl Client {
             .prepare_push(master_password, targets, options, true)
             .await?;
 
-        let mut folder_name_to_id = prepared.folder_name_to_id;
-        let mut folders_created = Vec::new();
-        let mut failed_folders: HashMap<String, String> = HashMap::new();
+        let mut folders = FolderCreationState::new(
+            prepared.folder_name_to_id,
+            prepared.folders_to_create_encrypted,
+        );
+        let mut pending_updates = prepared.updates;
+        // Process items that do not require creating a new folder first so systemic
+        // errors (401/403/422) abort before creating any new folder whenever possible.
+        pending_updates.sort_by_key(|u| u.folder_changed && !u.target_folder_existed);
 
-        for (folder_name, encrypted_name) in prepared.folders_to_create_encrypted {
-            match self
-                .create_folder(&api_url, &token.access_token, &encrypted_name)
-                .await
-            {
-                Ok(id) => {
-                    folder_name_to_id.insert(folder_name.clone(), id);
-                    folders_created.push(folder_name);
-                }
-                Err(message) => {
-                    failed_folders.insert(folder_name, message);
-                }
-            }
+        let mut outcome = PushApplyOutcome::default();
+        for item in pending_updates {
+            self.apply_single_cipher_update(
+                &api_url,
+                &token.access_token,
+                item,
+                &mut folders,
+                &mut outcome,
+            )
+            .await;
         }
 
-        let mut updated = 0;
-        let mut folders_reused = BTreeSet::new();
-        let mut failures = Vec::new();
-        let mut renamed_items = Vec::new();
-
-        for item in prepared.updates {
-            let folder_update = if item.folder_changed {
-                if let Some(fid) = folder_name_to_id.get(&item.target_folder_name) {
-                    Some(Some(fid.as_str()))
-                } else {
-                    let error = failed_folders
-                        .get(&item.target_folder_name)
-                        .cloned()
-                        .unwrap_or_else(|| "フォルダの作成に失敗しました".to_owned());
-                    failures.push(VaultPushFailure {
-                        service_id: item.service_id,
-                        service_name: item.service_name,
-                        cipher_id: item.cipher_id,
-                        error,
-                    });
-                    continue;
-                }
-            } else {
-                None
-            };
-
-            let Ok(body) = build_cipher_update_payload(
-                &item.raw_cipher,
-                folder_update,
-                item.encrypted_name.as_deref(),
-                &item.encrypted_for,
-            ) else {
-                failures.push(VaultPushFailure {
-                    service_id: item.service_id,
-                    service_name: item.service_name,
-                    cipher_id: item.cipher_id,
-                    error: "更新リクエストの構築に失敗しました".to_owned(),
-                });
-                continue;
-            };
-
-            match self
-                .put_cipher(&api_url, &token.access_token, &item.cipher_id, &body)
-                .await
-            {
-                Ok(()) => {
-                    updated += 1;
-                    if item.folder_changed && item.target_folder_existed {
-                        folders_reused.insert(item.target_folder_name);
-                    }
-                    if item.name_changed {
-                        renamed_items.push((item.cipher_id, item.service_name));
-                    }
-                }
-                Err(error) => {
-                    failures.push(VaultPushFailure {
-                        service_id: item.service_id,
-                        service_name: item.service_name,
-                        cipher_id: item.cipher_id,
-                        error,
-                    });
-                }
-            }
-        }
+        let folders_created = self
+            .rollback_empty_folders(&api_url, &token.access_token, folders.created)
+            .await;
 
         let summary = VaultPushApplyResponse {
-            updated,
+            updated: outcome.updated,
             skipped: prepared.preview.unchanged,
             excluded: prepared.preview.excluded,
             missing_in_vault: prepared.preview.missing_in_vault,
-            failed: failures.len(),
+            failed: outcome.failures.len(),
             folders_created,
-            folders_reused: folders_reused.into_iter().collect(),
-            failures,
+            folders_reused: outcome.folders_reused.into_iter().collect(),
+            failures: outcome.failures,
         };
-        Ok((summary, renamed_items))
+        Ok((summary, outcome.renamed_items))
+    }
+
+    async fn apply_single_cipher_update(
+        &self,
+        api_url: &str,
+        access_token: &str,
+        item: PreparedCipherUpdate,
+        folders: &mut FolderCreationState,
+        outcome: &mut PushApplyOutcome,
+    ) {
+        if let Some(reason) = &outcome.aborted_reason {
+            outcome.push_failure(&item, format!("共通エラーにより中断しました ({reason})"));
+            return;
+        }
+
+        let folder_id = match self
+            .ensure_folder_for_item(api_url, access_token, &item, folders)
+            .await
+        {
+            Ok(fid) => fid,
+            Err(err) => {
+                if should_abort_push_after_folder_error(err.status) {
+                    outcome.aborted_reason = Some(err.message.clone());
+                }
+                outcome.push_failure(&item, err.message);
+                return;
+            }
+        };
+
+        let folder_update = folder_id.as_deref().map(Some);
+        let Ok(body) = build_cipher_update_payload(
+            &item.raw_cipher,
+            folder_update,
+            item.encrypted_name.as_deref(),
+            &item.encrypted_for,
+        ) else {
+            outcome.push_failure(&item, "更新リクエストの構築に失敗しました".to_owned());
+            return;
+        };
+
+        match self
+            .put_cipher(api_url, access_token, &item.cipher_id, &body)
+            .await
+        {
+            Ok(()) => {
+                outcome.updated += 1;
+                if item.folder_changed {
+                    if item.target_folder_existed {
+                        outcome.folders_reused.insert(item.target_folder_name);
+                    } else {
+                        folders.record_assignment(&item.target_folder_name);
+                    }
+                }
+                if item.name_changed {
+                    outcome
+                        .renamed_items
+                        .push((item.cipher_id, item.service_name));
+                }
+            }
+            Err(err) => {
+                if should_abort_push_after_cipher_error(outcome.updated, err.status) {
+                    outcome.aborted_reason = Some(err.message.clone());
+                }
+                outcome.push_failure(&item, err.message);
+            }
+        }
+    }
+
+    async fn ensure_folder_for_item(
+        &self,
+        api_url: &str,
+        access_token: &str,
+        item: &PreparedCipherUpdate,
+        folders: &mut FolderCreationState,
+    ) -> Result<Option<String>, ApiCallError> {
+        if !item.folder_changed {
+            return Ok(None);
+        }
+        if let Some(fid) = folders.name_to_id.get(&item.target_folder_name) {
+            return Ok(Some(fid.clone()));
+        }
+        if let Some(error) = folders.failed.get(&item.target_folder_name) {
+            return Err(ApiCallError {
+                status: None,
+                message: error.clone(),
+            });
+        }
+        // Validate cipher payload construction before creating a new folder lazily.
+        if build_cipher_update_payload(
+            &item.raw_cipher,
+            Some(Some("__probe__")),
+            item.encrypted_name.as_deref(),
+            &item.encrypted_for,
+        )
+        .is_err()
+        {
+            return Err(ApiCallError {
+                status: None,
+                message: "更新リクエストの構築に失敗しました".to_owned(),
+            });
+        }
+        let Some(encrypted_name) = folders.pending_encrypted.get(&item.target_folder_name) else {
+            return Err(ApiCallError {
+                status: None,
+                message: "フォルダの作成に失敗しました".to_owned(),
+            });
+        };
+        match self
+            .create_folder(api_url, access_token, encrypted_name)
+            .await
+        {
+            Ok(id) => {
+                folders
+                    .name_to_id
+                    .insert(item.target_folder_name.clone(), id.clone());
+                folders.created.push(CreatedFolder {
+                    name: item.target_folder_name.clone(),
+                    id: id.clone(),
+                    assigned_count: 0,
+                });
+                Ok(Some(id))
+            }
+            Err(err) => {
+                folders
+                    .failed
+                    .insert(item.target_folder_name.clone(), err.message.clone());
+                Err(err)
+            }
+        }
+    }
+
+    async fn rollback_empty_folders(
+        &self,
+        api_url: &str,
+        access_token: &str,
+        created_folders: Vec<CreatedFolder>,
+    ) -> Vec<String> {
+        let mut kept = BTreeSet::new();
+        for folder in created_folders {
+            if folder.assigned_count > 0 {
+                kept.insert(folder.name);
+                continue;
+            }
+            if let Err(err) = self.delete_folder(api_url, access_token, &folder.id).await {
+                tracing::warn!(
+                    folder_id = %folder.id,
+                    error = %err,
+                    "failed to roll back empty Vaultwarden folder"
+                );
+                kept.insert(folder.name);
+            }
+        }
+        kept.into_iter().collect()
     }
 
     async fn create_folder(
@@ -1050,9 +1145,9 @@ impl Client {
         api_url: &str,
         access_token: &str,
         encrypted_name: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, ApiCallError> {
         #[derive(Deserialize)]
-        struct CreatedFolder {
+        struct CreatedFolderResponse {
             #[serde(alias = "Id")]
             id: String,
         }
@@ -1066,23 +1161,61 @@ impl Client {
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "Vaultwarden folder creation request failed");
-                "フォルダ作成で Vaultwarden との通信に失敗しました".to_owned()
+                ApiCallError {
+                    status: None,
+                    message: "フォルダ作成で Vaultwarden との通信に失敗しました".to_owned(),
+                }
             })?;
 
         let status = response.status();
         if !status.is_success() {
             tracing::error!(%status, "Vaultwarden folder creation returned error");
-            return Err(format!("フォルダの作成に失敗しました (HTTP {status})"));
+            return Err(ApiCallError {
+                status: Some(status.as_u16()),
+                message: format!("フォルダの作成に失敗しました (HTTP {status})"),
+            });
         }
-        let created: CreatedFolder = response.json().await.map_err(|e| {
+        let created: CreatedFolderResponse = response.json().await.map_err(|e| {
             tracing::error!(error = %e, "failed to parse Vaultwarden created folder response");
-            "フォルダ作成応答を解釈できませんでした".to_owned()
+            ApiCallError {
+                status: None,
+                message: "フォルダ作成応答を解釈できませんでした".to_owned(),
+            }
         })?;
         let id = created.id.trim();
         if id.is_empty() {
-            return Err("フォルダ作成応答に ID が含まれていません".to_owned());
+            return Err(ApiCallError {
+                status: None,
+                message: "フォルダ作成応答に ID が含まれていません".to_owned(),
+            });
         }
         Ok(id.to_owned())
+    }
+
+    async fn delete_folder(
+        &self,
+        api_url: &str,
+        access_token: &str,
+        folder_id: &str,
+    ) -> Result<(), String> {
+        let url = format!("{api_url}/api/folders/{folder_id}");
+        let response = self
+            .http
+            .delete(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, folder_id = %folder_id, "Vaultwarden folder rollback delete failed");
+                "空フォルダの削除で Vaultwarden との通信に失敗しました".to_owned()
+            })?;
+
+        let status = response.status();
+        if status.is_success() || status.as_u16() == 404 {
+            return Ok(());
+        }
+        tracing::error!(%status, folder_id = %folder_id, "Vaultwarden folder rollback delete returned error");
+        Err(format!("空フォルダの削除に失敗しました (HTTP {status})"))
     }
 
     async fn put_cipher(
@@ -1091,7 +1224,7 @@ impl Client {
         access_token: &str,
         cipher_id: &str,
         body: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<(), ApiCallError> {
         let url = format!("{api_url}/api/ciphers/{cipher_id}");
         let response = self
             .http
@@ -1102,7 +1235,10 @@ impl Client {
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, cipher_id = %cipher_id, "Vaultwarden cipher update failed");
-                "Vaultwarden との通信に失敗しました".to_owned()
+                ApiCallError {
+                    status: None,
+                    message: "Vaultwarden との通信に失敗しました".to_owned(),
+                }
             })?;
 
         let status = response.status();
@@ -1110,12 +1246,75 @@ impl Client {
             return Ok(());
         }
         tracing::error!(%status, cipher_id = %cipher_id, "Vaultwarden cipher update returned error");
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(format!(
-                "このアイテムを更新する権限がありません (HTTP {status})"
-            ));
+        let code = status.as_u16();
+        if code == 401 || code == 403 {
+            return Err(ApiCallError {
+                status: Some(code),
+                message: format!("このアイテムを更新する権限がありません (HTTP {status})"),
+            });
         }
-        Err(format!("アイテムの更新に失敗しました (HTTP {status})"))
+        Err(ApiCallError {
+            status: Some(code),
+            message: format!("アイテムの更新に失敗しました (HTTP {status})"),
+        })
+    }
+}
+
+#[derive(Default)]
+struct PushApplyOutcome {
+    updated: usize,
+    folders_reused: BTreeSet<String>,
+    failures: Vec<VaultPushFailure>,
+    renamed_items: Vec<(String, String)>,
+    aborted_reason: Option<String>,
+}
+
+impl PushApplyOutcome {
+    fn push_failure(&mut self, item: &PreparedCipherUpdate, error: String) {
+        self.failures.push(VaultPushFailure {
+            service_id: item.service_id,
+            service_name: item.service_name.clone(),
+            cipher_id: item.cipher_id.clone(),
+            error,
+        });
+    }
+}
+
+struct ApiCallError {
+    status: Option<u16>,
+    message: String,
+}
+
+struct CreatedFolder {
+    name: String,
+    id: String,
+    assigned_count: usize,
+}
+
+struct FolderCreationState {
+    name_to_id: HashMap<String, String>,
+    pending_encrypted: HashMap<String, String>,
+    created: Vec<CreatedFolder>,
+    failed: HashMap<String, String>,
+}
+
+impl FolderCreationState {
+    fn new(
+        name_to_id: HashMap<String, String>,
+        folders_to_create_encrypted: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            name_to_id,
+            pending_encrypted: folders_to_create_encrypted.into_iter().collect(),
+            created: Vec::new(),
+            failed: HashMap::new(),
+        }
+    }
+
+    fn record_assignment(&mut self, folder_name: &str) {
+        if let Some(created) = self.created.iter_mut().find(|f| f.name == folder_name) {
+            created.assigned_count += 1;
+        }
     }
 }
 

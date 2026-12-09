@@ -20,6 +20,8 @@
   let password = $state("");
   let updateName = $state(true);
   let updateFolder = $state(true);
+  let skipOtherFolder = $state(true);
+  let preserveExistingFolder = $state(true);
   let excludedIds = $state<string[]>([]);
   let busy = $state<"preview" | "apply" | undefined>();
   let error = $state<string | undefined>();
@@ -32,6 +34,8 @@
       ? computeEffectivePushPlan(preview, {
           updateName,
           updateFolder,
+          skipOtherFolder,
+          preserveExistingFolder,
           excludedIds: excludedSet,
         })
       : undefined,
@@ -104,6 +108,8 @@
         master_password: password,
         update_name: updateName,
         update_folder: updateFolder,
+        skip_other_folder: skipOtherFolder,
+        preserve_existing_folder: preserveExistingFolder,
         exclude_cipher_ids: [],
       });
       preview = response;
@@ -134,11 +140,16 @@
     busy = "apply";
     error = undefined;
     try {
+      const effectiveExcludedIds = plan.changedItems
+        .filter((entry) => entry.excluded)
+        .map((entry) => entry.item.cipher_id);
       const response = await applyVaultPush({
         master_password: password,
         update_name: updateName,
         update_folder: updateFolder,
-        exclude_cipher_ids: excludedIds,
+        skip_other_folder: skipOtherFolder,
+        preserve_existing_folder: preserveExistingFolder,
+        exclude_cipher_ids: effectiveExcludedIds,
       });
       password = "";
       preview = undefined;
@@ -161,7 +172,12 @@
   }
 </script>
 
-<Modal title="Vaultwarden へ反映" wide onclose={closeSafely}>
+<Modal
+  title="Vaultwarden へ反映"
+  wide
+  scrollKey={result ? "result" : preview ? "preview" : "form"}
+  onclose={closeSafely}
+>
   {#if !preview && !result}
     <p class="desc">
       確定リンク済みアイテムの日本語サービス名とカテゴリ別フォルダのみを
@@ -275,6 +291,23 @@
         <span>カテゴリ別フォルダを反映</span>
       </label>
     </fieldset>
+
+    {#if updateFolder}
+      <fieldset
+        class="options-inline options-inline-sub"
+        disabled={busy === "apply"}
+      >
+        <legend class="sr-only">フォルダ保護</legend>
+        <label class="check-row">
+          <input type="checkbox" bind:checked={skipOtherFolder} />
+          <span>「その他」はフォルダ対象外</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" bind:checked={preserveExistingFolder} />
+          <span>既存フォルダは上書きしない</span>
+        </label>
+      </fieldset>
+    {/if}
 
     {#if !optionsValid}
       <p class="error-banner" role="alert">
@@ -432,6 +465,20 @@
         </label>
       </fieldset>
 
+      {#if updateFolder}
+        <fieldset class="options" disabled={busy === "preview"}>
+          <legend>フォルダ保護</legend>
+          <label class="check-row">
+            <input type="checkbox" bind:checked={skipOtherFolder} />
+            <span>「その他」はフォルダ対象外</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" bind:checked={preserveExistingFolder} />
+            <span>既存フォルダは上書きしない</span>
+          </label>
+        </fieldset>
+      {/if}
+
       {#if !optionsValid}
         <p class="error-banner" role="alert">
           名前またはフォルダの少なくとも一方を選択してください
@@ -543,6 +590,10 @@
     display: flex
     flex-wrap: wrap
     gap: var(--sp-2)
+    margin-bottom: var(--sp-2)
+
+  .options-inline-sub
+    margin-bottom: var(--sp-3)
 
   .check-row
     display: flex
@@ -561,6 +612,7 @@
 
     .options-inline &
       flex: 1 1 200px
+      min-height: 36px
       margin-top: 0
 
     input
@@ -797,4 +849,9 @@
     padding: var(--sp-3) var(--sp-4)
     border-top: 1px solid var(--c-border)
     background: var(--c-surface-raised)
+    flex-wrap: nowrap
+
+    .btn
+      padding: var(--sp-2) var(--sp-3)
+      white-space: nowrap
 </style>

@@ -32,6 +32,8 @@ export function computeEffectivePushPlan(
   options: {
     updateName: boolean;
     updateFolder: boolean;
+    skipOtherFolder: boolean;
+    preserveExistingFolder: boolean;
     excludedIds: ReadonlySet<string>;
   },
 ): EffectivePushPlan {
@@ -44,10 +46,15 @@ export function computeEffectivePushPlan(
 
   for (const item of preview.items) {
     const categoryFolder = CATEGORY_LABELS[item.category];
+    const skipByOther = options.skipOtherFolder && item.category === "other";
+    const skipByExisting =
+      options.preserveExistingFolder && item.current_folder !== null;
+    const shouldAssignFolder =
+      options.updateFolder && !skipByOther && !skipByExisting;
     const nameChanged =
       options.updateName && item.current_name !== item.service_name;
     const folderChanged =
-      options.updateFolder && item.current_folder !== categoryFolder;
+      shouldAssignFolder && item.current_folder !== categoryFolder;
     const hasChange = nameChanged || folderChanged;
     const excluded = options.excludedIds.has(item.cipher_id);
     const willUpdate = hasChange && !excluded;
@@ -57,7 +64,7 @@ export function computeEffectivePushPlan(
       nameChanged,
       folderChanged,
       targetName: options.updateName ? item.service_name : item.current_name,
-      targetFolder: options.updateFolder ? categoryFolder : item.current_folder,
+      targetFolder: shouldAssignFolder ? categoryFolder : item.current_folder,
       hasChange,
       excluded,
       willUpdate,

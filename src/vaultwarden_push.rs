@@ -15,12 +15,62 @@ use crate::{
     },
 };
 
+/// Folder protection policy when `update_folder` is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderProtection {
+    pub skip_other: bool,
+    pub preserve_existing: bool,
+}
+
+impl Default for FolderProtection {
+    fn default() -> Self {
+        Self {
+            skip_other: true,
+            preserve_existing: true,
+        }
+    }
+}
+
 /// Options controlling which fields and items are pushed to Vaultwarden.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultPushOptions {
     pub update_name: bool,
     pub update_folder: bool,
+    pub folder_protection: FolderProtection,
     pub exclude_cipher_ids: HashSet<String>,
+}
+
+impl Default for VaultPushOptions {
+    fn default() -> Self {
+        Self {
+            update_name: true,
+            update_folder: true,
+            folder_protection: FolderProtection::default(),
+            exclude_cipher_ids: HashSet::new(),
+        }
+    }
+}
+
+/// Returns true when a cipher update failure indicates a systemic error (auth rejection or
+/// schema-level 422 before any item succeeded) and remaining new folder creations / updates
+/// should stop immediately.
+#[must_use]
+pub fn should_abort_push_after_cipher_error(
+    updated_so_far: usize,
+    http_status: Option<u16>,
+) -> bool {
+    match http_status {
+        Some(401) => true,
+        Some(403 | 422) => updated_so_far == 0,
+        _ => false,
+    }
+}
+
+/// Returns true when a folder creation failure indicates an auth rejection that will also
+/// fail all remaining requests.
+#[must_use]
+pub fn should_abort_push_after_folder_error(http_status: Option<u16>) -> bool {
+    matches!(http_status, Some(401 | 403))
 }
 
 /// Action planned for one confirmed Vaultwarden item.
@@ -413,10 +463,17 @@ impl PlanContext<'_> {
         let category_folder = target.category.label();
         let target_folder_exists = self.folder_name_to_id.contains_key(category_folder);
 
+        let skip_by_other =
+            self.options.folder_protection.skip_other && target.category == Category::Other;
+        let skip_by_existing =
+            self.options.folder_protection.preserve_existing && current_folder.is_some();
+        let should_assign_folder =
+            self.options.update_folder && !skip_by_other && !skip_by_existing;
+
         let name_changed =
             self.options.update_name && !is_blob && current_name != target.service_name;
         let folder_changed =
-            self.options.update_folder && current_folder.as_deref() != Some(category_folder);
+            should_assign_folder && current_folder.as_deref() != Some(category_folder);
         let status = if self.options.exclude_cipher_ids.contains(&target.cipher_id) {
             VaultPushItemStatus::Excluded
         } else if name_changed || folder_changed {
@@ -430,7 +487,7 @@ impl PlanContext<'_> {
         } else {
             current_name.clone()
         };
-        let target_folder = if self.options.update_folder {
+        let target_folder = if should_assign_folder {
             Some(category_folder.to_owned())
         } else {
             current_folder.clone()
@@ -808,6 +865,7 @@ mod tests {
         let opts = VaultPushOptions {
             update_name: true,
             update_folder: true,
+            folder_protection: FolderProtection::default(),
             exclude_cipher_ids: exclude,
         };
 
@@ -927,7 +985,7 @@ mod tests {
         let opts = VaultPushOptions {
             update_name: true,
             update_folder: false,
-            exclude_cipher_ids: HashSet::new(),
+            ..VaultPushOptions::default()
         };
         let planned = plan_push(&pascal_payload, None, "pw", kdf, &target, &opts, true)
             .expect("PascalCase Profile.Id populates encrypted_for");
@@ -942,5 +1000,186 @@ mod tests {
             matches!(err, PlanPushError::Invalid(_)),
             "missing profile id must be PlanPushError::Invalid, not Auth: {err:?}"
         );
+    }
+
+    fn protection_payload_and_targets() -> (KdfConfig, RawSyncPayload, Vec<VaultPushTarget>) {
+        let (user_key, kdf, enc_user_key) = test_keys();
+        let payload = RawSyncPayload {
+            profile: SyncProfile {
+                id: Some("user-uuid-protect".into()),
+                email: "u@example.com".into(),
+                key: Some(enc_user_key),
+                private_key: None,
+                organizations: vec![],
+                kdf: None,
+                kdf_iterations: None,
+                kdf_memory: None,
+                kdf_parallelism: None,
+            },
+            folders: vec![SyncFolder {
+                id: "folder-custom".into(),
+                name: Some(enc(&user_key, "独自フォルダ")),
+            }],
+            ciphers: vec![
+                json!({
+                    "id": "c-other-same-name",
+                    "type": 1,
+                    "folderId": null,
+                    "name": enc(&user_key, "未分類サービス"),
+                    "login": {}
+                }),
+                json!({
+                    "id": "c-other-rename",
+                    "type": 1,
+                    "folderId": null,
+                    "name": enc(&user_key, "old-other.example"),
+                    "login": {}
+                }),
+                json!({
+                    "id": "c-existing-same-name",
+                    "type": 1,
+                    "folderId": "folder-custom",
+                    "name": enc(&user_key, "既存フォルダ銀行"),
+                    "login": {}
+                }),
+                json!({
+                    "id": "c-existing-rename",
+                    "type": 1,
+                    "folderId": "folder-custom",
+                    "name": enc(&user_key, "old-custom-bank"),
+                    "login": {}
+                }),
+                json!({
+                    "id": "c-unassigned-card",
+                    "type": 3,
+                    "folderId": null,
+                    "name": enc(&user_key, "新カード"),
+                    "card": {}
+                }),
+            ],
+        };
+        let targets = vec![
+            VaultPushTarget {
+                service_id: 1,
+                service_name: "未分類サービス".into(),
+                category: Category::Other,
+                cipher_id: "c-other-same-name".into(),
+            },
+            VaultPushTarget {
+                service_id: 2,
+                service_name: "リネームその他".into(),
+                category: Category::Other,
+                cipher_id: "c-other-rename".into(),
+            },
+            VaultPushTarget {
+                service_id: 3,
+                service_name: "既存フォルダ銀行".into(),
+                category: Category::Bank,
+                cipher_id: "c-existing-same-name".into(),
+            },
+            VaultPushTarget {
+                service_id: 4,
+                service_name: "既存フォルダ銀行2".into(),
+                category: Category::Bank,
+                cipher_id: "c-existing-rename".into(),
+            },
+            VaultPushTarget {
+                service_id: 5,
+                service_name: "新カード".into(),
+                category: Category::CreditCard,
+                cipher_id: "c-unassigned-card".into(),
+            },
+        ];
+        (kdf, payload, targets)
+    }
+
+    #[test]
+    fn plan_push_respects_skip_other_folder_and_preserve_existing_folder() {
+        let (kdf, payload, targets) = protection_payload_and_targets();
+
+        // Default options: skip_other_folder=true, preserve_existing_folder=true.
+        let protected = plan_push(
+            &payload,
+            None,
+            "pw",
+            kdf,
+            &targets,
+            &VaultPushOptions::default(),
+            true,
+        )
+        .expect("protected plan");
+        assert_eq!(protected.preview.to_update, 3);
+        assert_eq!(protected.preview.unchanged, 2);
+        assert_eq!(
+            protected.preview.folders_to_create,
+            vec!["クレジットカード"],
+            "must not create その他 or 銀行 when protected"
+        );
+        assert!(protected.preview.folders_existing.is_empty());
+
+        let other_rename = protected
+            .preview
+            .items
+            .iter()
+            .find(|i| i.cipher_id == "c-other-rename")
+            .expect("other rename item");
+        assert!(other_rename.name_changed);
+        assert!(!other_rename.folder_changed);
+        assert_eq!(other_rename.target_folder, None);
+        assert_eq!(other_rename.status, VaultPushItemStatus::Update);
+
+        let existing_rename = protected
+            .preview
+            .items
+            .iter()
+            .find(|i| i.cipher_id == "c-existing-rename")
+            .expect("existing rename item");
+        assert!(existing_rename.name_changed);
+        assert!(!existing_rename.folder_changed);
+        assert_eq!(
+            existing_rename.target_folder.as_deref(),
+            Some("独自フォルダ")
+        );
+
+        // Both protections disabled: all 5 items change folders.
+        let unprotected = plan_push(
+            &payload,
+            None,
+            "pw",
+            kdf,
+            &targets,
+            &VaultPushOptions {
+                folder_protection: FolderProtection {
+                    skip_other: false,
+                    preserve_existing: false,
+                },
+                ..VaultPushOptions::default()
+            },
+            true,
+        )
+        .expect("unprotected plan");
+        assert_eq!(unprotected.preview.to_update, 5);
+        assert_eq!(unprotected.preview.unchanged, 0);
+        assert_eq!(
+            unprotected.preview.folders_to_create,
+            vec!["その他", "クレジットカード", "銀行"]
+        );
+    }
+
+    #[test]
+    fn abort_heuristics_distinguish_systemic_from_item_errors() {
+        assert!(should_abort_push_after_cipher_error(0, Some(401)));
+        assert!(should_abort_push_after_cipher_error(2, Some(401)));
+        assert!(should_abort_push_after_cipher_error(0, Some(403)));
+        assert!(!should_abort_push_after_cipher_error(1, Some(403)));
+        assert!(should_abort_push_after_cipher_error(0, Some(422)));
+        assert!(!should_abort_push_after_cipher_error(1, Some(422)));
+        assert!(!should_abort_push_after_cipher_error(0, Some(500)));
+        assert!(!should_abort_push_after_cipher_error(0, None));
+
+        assert!(should_abort_push_after_folder_error(Some(401)));
+        assert!(should_abort_push_after_folder_error(Some(403)));
+        assert!(!should_abort_push_after_folder_error(Some(500)));
+        assert!(!should_abort_push_after_folder_error(None));
     }
 }

@@ -84,6 +84,8 @@ export interface VaultPushRequest {
   master_password: string;
   update_name: boolean;
   update_folder: boolean;
+  skip_other_folder?: boolean;
+  preserve_existing_folder?: boolean;
   exclude_cipher_ids: string[];
 }
 

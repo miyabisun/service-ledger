@@ -16,7 +16,9 @@ use crate::{
     service::{
         AddressStatus, Category, ChangeMethod, NewService, Patch, Service, VaultItemSummary,
     },
-    vaultwarden_push::{VaultPushApplyResponse, VaultPushOptions, VaultPushPreviewResponse},
+    vaultwarden_push::{
+        FolderProtection, VaultPushApplyResponse, VaultPushOptions, VaultPushPreviewResponse,
+    },
 };
 
 pub type AppState = Arc<AppContext>;
@@ -58,6 +60,10 @@ pub struct VaultPushRequest {
     update_name: bool,
     #[serde(default = "default_true")]
     update_folder: bool,
+    #[serde(default)]
+    skip_other_folder: Option<bool>,
+    #[serde(default)]
+    preserve_existing_folder: Option<bool>,
     #[serde(default)]
     exclude_cipher_ids: Vec<String>,
 }
@@ -225,6 +231,10 @@ fn parse_push_request(
     let options = VaultPushOptions {
         update_name: req.update_name,
         update_folder: req.update_folder,
+        folder_protection: FolderProtection {
+            skip_other: req.skip_other_folder.unwrap_or(true),
+            preserve_existing: req.preserve_existing_folder.unwrap_or(true),
+        },
         exclude_cipher_ids,
     };
     Ok((password, options))

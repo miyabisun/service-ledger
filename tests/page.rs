@@ -14,11 +14,12 @@ use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use serde_json::{Value, json};
 use service_ledger::vaultwarden::{
-    KdfConfig, SymmetricKey, derive_master_key, encrypt_type2, stretch_master_key,
+    KdfConfig, SymmetricKey, decrypt_cipher_string, derive_master_key, encrypt_type2,
+    stretch_master_key,
 };
 use std::{
     future::Future,
@@ -945,6 +946,7 @@ struct PageMockVw {
     user_id: String,
     enc_user_key: String,
     folders: Arc<Mutex<Vec<Value>>>,
+    deleted_folders: Arc<Mutex<Vec<String>>>,
     ciphers: Arc<Mutex<Vec<Value>>>,
     fail_cipher_id: String,
 }
@@ -1007,6 +1009,24 @@ impl PageMockVw {
                 "login": {"uris": [{"uri": Self::enc("https://ready-bank.example")}]},
                 "deletedDate": null
             }),
+            json!({
+                "id": "page-other-1",
+                "type": 1,
+                "folderId": null,
+                "organizationId": null,
+                "name": Self::enc("未分類メモ"),
+                "login": {"uris": [{"uri": Self::enc("https://other-memo.example")}]},
+                "deletedDate": null
+            }),
+            json!({
+                "id": "page-custom-1",
+                "type": 1,
+                "folderId": "page-folder-custom",
+                "organizationId": null,
+                "name": Self::enc("個人管理銀行"),
+                "login": {"uris": [{"uri": Self::enc("https://custom-bank.example")}]},
+                "deletedDate": null
+            }),
         ];
         // Add extra items so the preview diff list exceeds the modal viewport height
         // and verifies the sticky apply footer remains immediately visible without scrolling.
@@ -1024,10 +1044,17 @@ impl PageMockVw {
         Self {
             user_id: "page-user-uuid-1".into(),
             enc_user_key,
-            folders: Arc::new(Mutex::new(vec![json!({
-                "id": "page-folder-bank",
-                "name": Self::enc("銀行")
-            })])),
+            folders: Arc::new(Mutex::new(vec![
+                json!({
+                    "id": "page-folder-bank",
+                    "name": Self::enc("銀行")
+                }),
+                json!({
+                    "id": "page-folder-custom",
+                    "name": Self::enc("個人フォルダ")
+                }),
+            ])),
+            deleted_folders: Arc::new(Mutex::new(Vec::new())),
             ciphers: Arc::new(Mutex::new(ciphers)),
             fail_cipher_id: "page-fail-1".into(),
         }
@@ -1071,6 +1098,17 @@ impl PageMockVw {
                     let created = json!({"id": id, "name": body["name"]});
                     folders.push(created.clone());
                     (StatusCode::OK, Json(created))
+                }),
+            )
+            .route(
+                "/api/folders/{id}",
+                delete(|State(s): State<Self>, Path(id): Path<String>| async move {
+                    s.folders
+                        .lock()
+                        .unwrap()
+                        .retain(|f| f["id"].as_str() != Some(id.as_str()));
+                    s.deleted_folders.lock().unwrap().push(id);
+                    StatusCode::OK
                 }),
             )
             .route(
@@ -1148,6 +1186,8 @@ async fn seed_push_services(base: &str) {
         json!({"name": "サンプルカード", "category": "credit_card", "source": "fixture"}),
         json!({"name": "テスト証券", "website_url": "https://unstable-sec.example", "category": "securities", "source": "fixture"}),
         json!({"name": "整理済み銀行", "website_url": "https://ready-bank.example", "category": "bank", "source": "fixture"}),
+        json!({"name": "未分類メモ", "website_url": "https://other-memo.example", "category": "other", "source": "fixture"}),
+        json!({"name": "個人管理銀行", "website_url": "https://custom-bank.example", "category": "bank", "source": "fixture"}),
     ];
     for i in 1..=16 {
         seeds.push(json!({
@@ -1262,16 +1302,35 @@ async fn check_push_preview_viewports(page: &Page, base: &str, shot_dir: Option<
         ("light", 360, 800),
         ("dark", 360, 800),
         ("light", 320, 640),
+        ("dark", 320, 640),
     ] {
         let label = format!("{theme}-{width}x{height}");
         page.look(theme, width, height).await;
         open_push_modal(page, base).await;
+        page.until(
+            &format!("{label}: form protection checkboxes rendered"),
+            "const d = document.querySelector('[role=dialog]'); \
+             return !!document.querySelector('input#vault-push-password') \
+             && d?.textContent.includes('「その他」はフォルダ対象外') \
+             && d?.textContent.includes('既存フォルダは上書きしない');",
+            Value::Null,
+        )
+        .await;
+        assert_modal_fits(page, width, &format!("form-{label}")).await;
+        if let Some(dir) = shot_dir
+            && width == 360
+        {
+            page.screenshot(&dir.join(format!("push-form-{label}.png")))
+                .await;
+        }
         enter_push_password_and_preview(page, "page-pw").await;
         page.until(
             &format!("{label}: preview items rendered"),
             "const d = document.querySelector('[role=dialog]'); \
              return document.querySelectorAll('.diff-item').length === 19 \
              && d?.textContent.includes('19 件を反映する') \
+             && d?.textContent.includes('「その他」はフォルダ対象外') \
+             && d?.textContent.includes('既存フォルダは上書きしない') \
              && d?.textContent.includes('これはプレビューです（未反映）');",
             Value::Null,
         )
@@ -1319,7 +1378,67 @@ async fn check_push_preview_viewports(page: &Page, base: &str, shot_dir: Option<
     }
 }
 
-async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&std::path::Path>) {
+async fn check_push_protection_toggles(page: &Page) {
+    // Toggle protection options live in preview: disabling both adds other + custom-folder items.
+    click(
+        page,
+        "skip other checkbox",
+        "[...document.querySelectorAll('[role=dialog] label')].find((l) => l.textContent.includes('「その他」はフォルダ対象外'))?.querySelector('input[type=checkbox]')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "other item added to preview",
+        "const d = document.querySelector('[role=dialog]'); \
+         return document.querySelectorAll('.diff-item').length === 20 \
+         && d?.textContent.includes('20 件を反映する') \
+         && d?.textContent.includes('その他');",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "preserve existing folder checkbox",
+        "[...document.querySelectorAll('[role=dialog] label')].find((l) => l.textContent.includes('既存フォルダは上書きしない'))?.querySelector('input[type=checkbox]')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "custom-folder item added to preview",
+        "return document.querySelectorAll('.diff-item').length === 21 \
+         && document.querySelector('[role=dialog]')?.textContent.includes('21 件を反映する');",
+        Value::Null,
+    )
+    .await;
+    // Re-enable both protections before applying.
+    click(
+        page,
+        "re-enable skip other checkbox",
+        "[...document.querySelectorAll('[role=dialog] label')].find((l) => l.textContent.includes('「その他」はフォルダ対象外'))?.querySelector('input[type=checkbox]')",
+        Value::Null,
+    )
+    .await;
+    click(
+        page,
+        "re-enable preserve existing folder checkbox",
+        "[...document.querySelectorAll('[role=dialog] label')].find((l) => l.textContent.includes('既存フォルダは上書きしない'))?.querySelector('input[type=checkbox]')",
+        Value::Null,
+    )
+    .await;
+    page.until(
+        "protection restored to 19 items",
+        "return document.querySelectorAll('.diff-item').length === 19;",
+        Value::Null,
+    )
+    .await;
+}
+
+async fn check_push_apply_and_escape(
+    page: &Page,
+    base: &str,
+    mock_vw: &PageMockVw,
+    shot_dir: Option<&std::path::Path>,
+) {
     page.look("light", 1440, 900).await;
     open_push_modal(page, base).await;
     enter_push_password_and_preview(page, "page-pw").await;
@@ -1329,6 +1448,7 @@ async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&
         Value::Null,
     )
     .await;
+    check_push_protection_toggles(page).await;
     click(
         page,
         "exclude card checkbox",
@@ -1356,6 +1476,37 @@ async fn check_push_apply_and_escape(page: &Page, base: &str, shot_dir: Option<&
         Value::Null,
     )
     .await;
+    // Verify failed category folder ("証券") was rolled back and does not remain in mock Vaultwarden.
+    let remaining_names: Vec<String> = mock_vw
+        .folders
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            String::from_utf8(
+                decrypt_cipher_string(f["name"].as_str().unwrap(), &PageMockVw::user_key())
+                    .unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        !remaining_names.contains(&"証券".to_owned()),
+        "failed category folder 証券 must be rolled back: {remaining_names:?}"
+    );
+    assert!(
+        !remaining_names.contains(&"その他".to_owned()),
+        "protected other category folder must not be created: {remaining_names:?}"
+    );
+    assert!(
+        remaining_names.contains(&"Web".to_owned()),
+        "succeeded category folder Web must remain: {remaining_names:?}"
+    );
+    assert_eq!(
+        mock_vw.deleted_folders.lock().unwrap().len(),
+        1,
+        "exactly one empty folder rolled back via DELETE /api/folders/{{id}}"
+    );
     assert_modal_fits(page, 1440, "result-light-1440").await;
     if let Some(dir) = shot_dir {
         page.screenshot(&dir.join("push-result-light-1440x900.png"))
@@ -1400,7 +1551,8 @@ async fn vaultwarden_push_modal_flow(page: Arc<Page>, shared: Arc<Ledger>) {
     }
 
     // 2. Configured server with 0 confirmed links -> empty state.
-    let vw_url = PageMockVw::new().start().await;
+    let mock_vw = PageMockVw::new();
+    let vw_url = mock_vw.clone().start().await;
     let data = tempfile::tempdir().unwrap();
     let (mut server, base) = start_push_page_server(&data, &vw_url).await;
 
@@ -1435,7 +1587,7 @@ async fn vaultwarden_push_modal_flow(page: Arc<Page>, shared: Arc<Ledger>) {
     }
 
     check_push_preview_viewports(&page, &base, shot_dir.as_deref()).await;
-    check_push_apply_and_escape(&page, &base, shot_dir.as_deref()).await;
+    check_push_apply_and_escape(&page, &base, &mock_vw, shot_dir.as_deref()).await;
 
     let _ = server.kill();
     let _ = server.wait();

@@ -229,6 +229,8 @@ describe("VaultPushModal", () => {
       master_password: "good-password",
       update_name: true,
       update_folder: true,
+      skip_other_folder: true,
+      preserve_existing_folder: true,
       exclude_cipher_ids: ["c-card"],
     });
     unsub();
@@ -279,7 +281,7 @@ describe("VaultPushModal", () => {
           excluded: 0,
           missing_in_vault: 0,
           failed: 1,
-          folders_created: ["銀行"],
+          folders_created: [],
           folders_reused: [],
           failures: [
             {
@@ -362,5 +364,140 @@ describe("VaultPushModal", () => {
       await screen.findByText(/更新が必要なアイテムはありません/),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: /件を反映する/ })).toBeNull();
+  });
+
+  it("toggles folder protection options in preview and forwards them on apply", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          configured: true,
+          public_url: "https://vault.sis.jp",
+          item_count: 2,
+          confirmed_link_count: 2,
+          last_synced_at: null,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          items: [
+            {
+              service_id: 1,
+              service_name: "未分類メモ",
+              category: "other",
+              cipher_id: "c-other",
+              current_name: "未分類メモ",
+              target_name: "未分類メモ",
+              name_changed: false,
+              current_folder: null,
+              target_folder: null,
+              target_folder_exists: false,
+              folder_changed: false,
+              status: "unchanged",
+            },
+            {
+              service_id: 2,
+              service_name: "独自フォルダ銀行",
+              category: "bank",
+              cipher_id: "c-custom",
+              current_name: "独自フォルダ銀行",
+              target_name: "独自フォルダ銀行",
+              name_changed: false,
+              current_folder: "個人フォルダ",
+              target_folder: "個人フォルダ",
+              target_folder_exists: false,
+              folder_changed: false,
+              status: "unchanged",
+            },
+          ],
+          folders_to_create: [],
+          folders_existing: [],
+          to_update: 0,
+          unchanged: 2,
+          excluded: 0,
+          missing_in_vault: 0,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          updated: 2,
+          skipped: 0,
+          excluded: 0,
+          missing_in_vault: 0,
+          failed: 0,
+          folders_created: ["その他", "銀行"],
+          folders_reused: [],
+          failures: [],
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(VaultPushModal, { onclose: vi.fn() });
+    const passwordInput = await screen.findByLabelText("マスターパスワード");
+    const skipOtherForm = screen.getByRole("checkbox", {
+      name: "「その他」はフォルダ対象外",
+    }) as HTMLInputElement;
+    const preserveForm = screen.getByRole("checkbox", {
+      name: "既存フォルダは上書きしない",
+    }) as HTMLInputElement;
+    expect(skipOtherForm.checked).toBe(true);
+    expect(preserveForm.checked).toBe(true);
+
+    // Unchecking folder reflection hides folder protection options.
+    const folderToggle = screen.getByRole("checkbox", {
+      name: "カテゴリ別フォルダを反映",
+    });
+    await fireEvent.click(folderToggle);
+    expect(
+      screen.queryByRole("checkbox", {
+        name: "「その他」はフォルダ対象外",
+      }),
+    ).toBeNull();
+    await fireEvent.click(folderToggle);
+
+    await fireEvent.input(passwordInput, {
+      target: { value: "good-password" },
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "プレビューを取得" }),
+    );
+
+    expect(
+      await screen.findByText(/更新が必要なアイテムはありません/),
+    ).toBeTruthy();
+
+    // Uncheck both protection options in preview -> both items become pending updates.
+    await fireEvent.click(
+      screen.getByRole("checkbox", {
+        name: "「その他」はフォルダ対象外",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "1 件を反映する" })).toBeTruthy();
+    await fireEvent.click(
+      screen.getByRole("checkbox", { name: "既存フォルダは上書きしない" }),
+    );
+    expect(screen.getByRole("button", { name: "2 件を反映する" })).toBeTruthy();
+    expect(screen.getByText("新規作成フォルダ")).toBeTruthy();
+
+    await fireEvent.click(
+      screen.getByRole("button", { name: "2 件を反映する" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain("更新 2 件");
+    });
+
+    const previewBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(previewBody.skip_other_folder).toBe(true);
+    expect(previewBody.preserve_existing_folder).toBe(true);
+
+    const applyBody = JSON.parse(String(fetchMock.mock.calls[2][1]?.body));
+    expect(applyBody).toEqual({
+      master_password: "good-password",
+      update_name: true,
+      update_folder: true,
+      skip_other_folder: false,
+      preserve_existing_folder: false,
+      exclude_cipher_ids: [],
+    });
   });
 });
